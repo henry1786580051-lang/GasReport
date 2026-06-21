@@ -12,6 +12,7 @@ const entries = [
   ["src/data.js", "src/data.js"],
   ["src/vendor/xlsx.full.min.js", "src/vendor/xlsx.full.min.js"],
   ["src/vendor/echarts.min.js", "src/vendor/echarts.min.js"],
+  ["src/encyclopedia-data.js", "src/encyclopedia-data.js"],
 ];
 
 await rm(dist, { recursive: true, force: true });
