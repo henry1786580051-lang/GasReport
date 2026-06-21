@@ -210,6 +210,7 @@ fn load_saved_data(app: AppHandle) -> Result<Option<serde_json::Value>, String> 
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             get_app_status,
             set_source_directory,

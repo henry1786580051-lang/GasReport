@@ -3189,6 +3189,17 @@
       if (event.key === "Escape") closeSourceDirectoryDialog();
     });
 
+    // Tauri: 拦截 target="_blank" 链接，使用 shell.open 在系统浏览器中打开
+    if (isTauriRuntime()) {
+      document.addEventListener("click", (event) => {
+        const link = event.target.closest('a[target="_blank"]');
+        if (link && link.href) {
+          event.preventDefault();
+          window.__TAURI__.shell.open(link.href);
+        }
+      });
+    }
+
     hydrateIcons();
     render();
 
