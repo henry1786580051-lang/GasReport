@@ -1,0 +1,66 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build frontend dist
+        run: npm run build:tauri:dist
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'GasReport ${{ github.ref_name }}'
+          releaseBody: |
+            ## GasReport v1.0.0
+
+            特气运行监控仪表盘 — 首次发布
+
+            ### 下载安装
+
+            下载下方 `GasReport_1.0.0_x64-setup.exe`，双击运行即可安装使用。
+
+            ### 功能
+            - 📊 特气运行一览 — 每日运行状态总览与优先级告警
+            - 📈 用量分析 — 按日/月/年粒度的趋势分析与热力图
+            - 🛢️ 气瓶状态 — 所有气柜当前读数与换瓶风险排序
+            - ⏳ 库存保质期 — 到期日追踪与预警
+            - 📚 气体百科 — 35+ 种特气知识库
+
+            ### 使用说明
+            1. 安装后打开 GasReport
+            2. 点击「导入 Excel」或「选择来源」加载特气数据
+            3. 应用会自动解析并展示所有分析视图
+          releaseDraft: false
+          prerelease: false
+          args: '--target x86_64-pc-windows-msvc'
