@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GasReport</title>
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <div class="app-frame">
+      <aside class="sidebar" aria-label="主导航">
+        <div class="workspace-mark">
+          <div class="workspace-icon">G</div>
+          <div>
+            <div class="workspace-name">GasReport</div>
+            <div class="workspace-meta" id="sourceMeta">加载中</div>
+          </div>
+        </div>
+
+        <nav class="nav-list">
+          <button class="nav-item active" data-view="overview" type="button" aria-label="一览">
+            <span class="nav-icon" data-icon="layout"></span>
+            <span>一览</span>
+          </button>
+          <button class="nav-item" data-view="usage" type="button" aria-label="用量分析">
+            <span class="nav-icon" data-icon="chart"></span>
+            <span>用量分析</span>
+          </button>
+          <button class="nav-item" data-view="cylinders" type="button" aria-label="气瓶状态">
+            <span class="nav-icon" data-icon="cylinder"></span>
+            <span>气瓶状态</span>
+          </button>
+          <button class="nav-item" data-view="inventory" type="button" aria-label="库存保质期">
+            <span class="nav-icon" data-icon="hourglass"></span>
+            <span>库存保质期</span>
+          </button>
+          <button class="nav-item" data-view="encyclopedia" type="button" aria-label="气体百科">
+            <span class="nav-icon" data-icon="book"></span>
+            <span>气体百科</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section">
+          <div class="sidebar-label">当前读数</div>
+          <div class="sidebar-card">
+            <div class="sidebar-date" id="latestReadingDate">--</div>
+            <div class="sidebar-small">23:00</div>
+          </div>
+        </div>
+
+        <div class="sidebar-spacer"></div>
+      </aside>
+
+      <main class="main-shell">
+        <header class="topbar">
+          <div>
+            <div class="eyebrow" id="viewEyebrow">Gas cabinet analytics</div>
+            <h1 id="viewTitle">特气运行一览</h1>
+          </div>
+          <div class="topbar-actions">
+            <input id="excelInput" type="file" accept=".xlsx,.xls,.xlsm" hidden />
+            <input id="folderInput" type="file" accept=".xlsx,.xls,.xlsm" multiple hidden />
+            <button class="import-button" id="importButton" type="button" title="导入新的 Excel 数据">
+              <span data-icon="upload"></span>
+              <span>导入 Excel</span>
+            </button>
+            <button class="import-button" id="folderButton" type="button" title="选择包含特气表格的文件夹">
+              <span data-icon="folder"></span>
+              <span>选择来源</span>
+            </button>
+            <div class="search-pill">
+              <span data-icon="search"></span>
+              <input id="searchInput" type="search" placeholder="搜索气体或气柜" />
+            </div>
+            <button class="icon-button" id="refreshButton" type="button" title="读取已选择来源中的最新表格">
+              <span data-icon="refresh"></span>
+            </button>
+          </div>
+        </header>
+
+        <section class="content" id="appContent" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <div class="source-dialog-backdrop" id="sourceDialog" hidden>
+      <section class="source-dialog" role="dialog" aria-modal="true" aria-labelledby="sourceDialogTitle">
+        <div class="source-dialog-header">
+          <h2 id="sourceDialogTitle">设置来源目录</h2>
+        </div>
+        <label class="source-path-field" for="sourceDirectoryInput">
+          <span>目录路径</span>
+          <input id="sourceDirectoryInput" type="text" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="source-dialog-actions">
+          <button class="dialog-button secondary" id="sourceDialogCancel" type="button">取消</button>
+          <button class="dialog-button primary" id="sourceDialogConfirm" type="button">确认</button>
+        </div>
+      </section>
+    </div>
+
+    <script src="./src/vendor/xlsx.full.min.js"></script>
+    <script src="./src/vendor/echarts.min.js"></script>
+    <script src="./src/data.js?v=20260621-default-20"></script>
+    <script src="./src/encyclopedia-data.js?v=20260621-knowledge-base"></script>
+    <script src="./src/app.js?v=20260621-encyclopedia"></script>
+  </body>
+</html>
