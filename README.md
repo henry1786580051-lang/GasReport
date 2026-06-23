@@ -6,9 +6,7 @@
 ![Tauri](https://img.shields.io/badge/Tauri-2.0-FFC131?logo=tauri&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 
-<p align="center">
-  <img src="UI 设计参考.png" alt="GasReport 界面预览" width="80%" />
-</p>
+
 
 特气运行监控仪表盘 — 专为半导体工厂设计，覆盖特气用量分析、气瓶状态追踪、库存保质期管理和气体百科知识库。
 
