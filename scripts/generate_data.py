@@ -90,17 +90,26 @@ def inferred_cylinder_change(
     if previous_value is None or current_value is None or capacity is None or capacity <= 0:
         return False
 
-    # Missing Gas Change entries can be inferred only from a credible low-to-full
-    # reset, avoiding meter drift and incorrect S.G-FAB capacity values.
+    # Most switches happen near the configured change value, but manual early
+    # replacement can happen before it is reached. A second full-recovery rule
+    # accepts only large jumps back to the full-bottle range, rejecting drift.
     switch_value = remains if remains is not None else 0
     usable_span = max(capacity - switch_value, 1)
-    return (
+    low_to_full_reset = (
         current_value >= capacity * 0.7
         and current_value <= capacity * 1.05
         and previous_value <= switch_value + usable_span * 0.25
         and current_value > previous_value
         and current_value - previous_value >= capacity * 0.25
     )
+    full_recovery_reset = (
+        current_value >= capacity * 0.85
+        and current_value <= capacity * 1.05
+        and previous_value <= capacity * 0.6
+        and current_value > previous_value
+        and current_value - previous_value >= capacity * 0.35
+    )
+    return low_to_full_reset or full_recovery_reset
 
 
 def excel_daily_consumption(

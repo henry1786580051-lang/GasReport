@@ -236,17 +236,25 @@
     if (monitoringRule?.mode === "pressure-meter") return false;
     if (previousValue === null || currentValue === null || capacity === null || capacity <= 0) return false;
 
-    // Infer only a credible low-to-full reset. This rejects small meter drift and
-    // bad S.G-FAB capacities that are far below the actual meter range.
+    // Infer a credible cylinder reset. Most switches happen near the configured
+    // change value, but manual early replacement can occur while a cylinder still
+    // has usable pressure. The full-recovery path requires a large jump back to
+    // the full-bottle range, so ordinary pressure fluctuation is not classified.
     const switchValue = remains === null ? 0 : remains;
     const usableSpan = Math.max(capacity - switchValue, 1);
-    return (
+    const lowToFullReset =
       currentValue >= capacity * 0.7 &&
       currentValue <= capacity * 1.05 &&
       previousValue <= switchValue + usableSpan * 0.25 &&
       currentValue > previousValue &&
-      currentValue - previousValue >= capacity * 0.25
-    );
+      currentValue - previousValue >= capacity * 0.25;
+    const fullRecoveryReset =
+      currentValue >= capacity * 0.85 &&
+      currentValue <= capacity * 1.05 &&
+      previousValue <= capacity * 0.6 &&
+      currentValue > previousValue &&
+      currentValue - previousValue >= capacity * 0.35;
+    return lowToFullReset || fullRecoveryReset;
   }
 
   function excelDailyConsumption(previousValue, currentValue, changeValue, capacity, isLiquidInventory, monitoringRule = null) {
