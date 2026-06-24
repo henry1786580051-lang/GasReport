@@ -238,8 +238,8 @@
 
     // Infer a credible cylinder reset. Most switches happen near the configured
     // change value, but manual early replacement can occur while a cylinder still
-    // has usable pressure. The full-recovery path requires a large jump back to
-    // the full-bottle range, so ordinary pressure fluctuation is not classified.
+    // has usable pressure. Each path requires a large upward reset, so ordinary
+    // pressure fluctuation is not classified as a cylinder change.
     const switchValue = remains === null ? 0 : remains;
     const usableSpan = Math.max(capacity - switchValue, 1);
     const lowToFullReset =
@@ -254,7 +254,13 @@
       previousValue <= capacity * 0.6 &&
       currentValue > previousValue &&
       currentValue - previousValue >= capacity * 0.35;
-    return lowToFullReset || fullRecoveryReset;
+    const earlyReplacementReset =
+      currentValue >= capacity * 0.6 &&
+      currentValue <= capacity * 1.05 &&
+      previousValue <= switchValue + usableSpan * 0.25 &&
+      currentValue > previousValue &&
+      currentValue - previousValue >= capacity * 0.35;
+    return lowToFullReset || fullRecoveryReset || earlyReplacementReset;
   }
 
   function excelDailyConsumption(previousValue, currentValue, changeValue, capacity, isLiquidInventory, monitoringRule = null) {
@@ -421,11 +427,14 @@
         const previousValue = correctedReading(id, previous.date, numeric(row[previous.col]), corrections);
         const currentValue = correctedReading(id, current.date, numeric(row[current.col]), corrections);
         const recordedChange = changeByNo.get(no)?.get(current.date) || 0;
-        const inferredChange =
+        const readingIndicatesChange =
           !isLiquidInventory &&
-          !recordedChange &&
           inferredCylinderChange(previousValue, currentValue, capacity, remains, monitoringRule);
-        const changeValue = recordedChange || (inferredChange ? 1 : 0);
+        // Gas Change can be entered a day late or copied independently of the
+        // readings. For cylinders, only accept it when the reading reset agrees.
+        const acceptedRecordedChange = !isLiquidInventory && recordedChange && readingIndicatesChange ? recordedChange : 0;
+        const inferredChange = !isLiquidInventory && !recordedChange && readingIndicatesChange;
+        const changeValue = isLiquidInventory ? recordedChange : acceptedRecordedChange || (inferredChange ? 1 : 0);
         let consumption = null;
         let calcMode = "normal";
         let calculationSource = inferredChange ? "inferred-excel-rule" : "excel-rule";
@@ -1016,7 +1025,7 @@
   function renderChangeList(records, limit = 8) {
     const rows = records
       .slice()
-      .sort((a, b) => Math.abs(b.change || 0) - Math.abs(a.change || 0))
+      .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || Math.abs(b.change || 0) - Math.abs(a.change || 0))
       .slice(0, limit);
     if (!rows.length) return '<div class="empty-state">当日无换瓶或充装记录</div>';
 
@@ -1027,7 +1036,8 @@
             const isFill = row.calcMode === "liquid-fill";
             const action = isFill ? "充装" : "换瓶";
             const actionValue = isFill ? formatValue(row.change, row.unit, 2) : `${formatNumber(row.change, 0)} 瓶`;
-            const meta = `${action} ${actionValue} / 用量 ${formatValue(row.consumption, row.unit)} / ${formatValue(row.previousReading, row.unit)} -> ${formatValue(row.reading, row.unit)}`;
+            const recordedAt = row.date ? `读数时间 ${row.date} 23:00` : "读数时间未提供";
+            const meta = `${recordedAt} / ${action} ${actionValue} / 用量 ${formatValue(row.consumption, row.unit)} / ${formatValue(row.previousReading, row.unit)} -> ${formatValue(row.reading, row.unit)}`;
             return `
               <div class="alert-item">
                 <span class="unit-icon ${unitClass(row.unit)}" data-icon="${unitIcon(row.unit)}"></span>

@@ -91,8 +91,8 @@ def inferred_cylinder_change(
         return False
 
     # Most switches happen near the configured change value, but manual early
-    # replacement can happen before it is reached. A second full-recovery rule
-    # accepts only large jumps back to the full-bottle range, rejecting drift.
+    # replacement can happen before it is reached. Every path requires a large
+    # upward reset, avoiding classification of ordinary meter drift as a change.
     switch_value = remains if remains is not None else 0
     usable_span = max(capacity - switch_value, 1)
     low_to_full_reset = (
@@ -109,7 +109,14 @@ def inferred_cylinder_change(
         and current_value > previous_value
         and current_value - previous_value >= capacity * 0.35
     )
-    return low_to_full_reset or full_recovery_reset
+    early_replacement_reset = (
+        current_value >= capacity * 0.6
+        and current_value <= capacity * 1.05
+        and previous_value <= switch_value + usable_span * 0.25
+        and current_value > previous_value
+        and current_value - previous_value >= capacity * 0.35
+    )
+    return low_to_full_reset or full_recovery_reset or early_replacement_reset
 
 
 def excel_daily_consumption(
@@ -273,12 +280,15 @@ def build_data() -> dict[str, Any]:
             previous_value = readings[previous_day]
             current_value = readings[day]
             recorded_change = change_by_no.get(no_int, {}).get(day, 0.0)
-            inferred_change = (
+            reading_indicates_change = (
                 not is_liquid_inventory
-                and not recorded_change
                 and inferred_cylinder_change(previous_value, current_value, capacity, remains, monitoring_rule)
             )
-            change_value = recorded_change or (1.0 if inferred_change else 0.0)
+            # Gas Change can be entered a day late or copied independently of the
+            # readings. For cylinders, accept it only when the reading reset agrees.
+            accepted_recorded_change = recorded_change if not is_liquid_inventory and reading_indicates_change else 0.0
+            inferred_change = not is_liquid_inventory and not recorded_change and reading_indicates_change
+            change_value = recorded_change if is_liquid_inventory else accepted_recorded_change or (1.0 if inferred_change else 0.0)
 
             consumption: float | None = None
             calc_mode = "normal"
