@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = ROOT / "src" / "data.js"
 TARGET_WORKBOOK_PATTERN = re.compile(r"^特气每日用量记录表2026年最新版(?:\s*\(\d+\))?\.(xlsx|xlsm|xls)$", re.I)
 SOURCE_DIRECTORY: Path | None = None
+MAX_WORKBOOK_BYTES = 50 * 1024 * 1024
+MAX_JSON_BODY_BYTES = 40 * 1024 * 1024
 
 
 class GasReportHandler(SimpleHTTPRequestHandler):
@@ -23,14 +25,14 @@ class GasReportHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "content-type")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
     def do_OPTIONS(self) -> None:
-        self.send_response(HTTPStatus.NO_CONTENT)
-        self.end_headers()
+        # The local API is intentionally same-origin. Enabling CORS here would
+        # let arbitrary websites read the generated gas data from localhost.
+        self.send_error(HTTPStatus.FORBIDDEN)
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -56,6 +58,12 @@ class GasReportHandler(SimpleHTTPRequestHandler):
                 self.write_json(
                     HTTPStatus.NOT_FOUND,
                     {"ok": False, "error": f"no matching workbook in {SOURCE_DIRECTORY}"},
+                )
+                return
+            if latest.stat().st_size > MAX_WORKBOOK_BYTES:
+                self.write_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"ok": False, "error": "Excel file exceeds the 50 MB limit"},
                 )
                 return
             body = latest.read_bytes()
@@ -123,6 +131,8 @@ class GasReportHandler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0:
             raise ValueError("empty request body")
+        if length > MAX_JSON_BODY_BYTES:
+            raise ValueError("request body is too large")
         payload = json.loads(self.rfile.read(length).decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("request body must be a JSON object")

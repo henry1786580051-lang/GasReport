@@ -1,6 +1,6 @@
 [package]
 name = "gasreport"
-version = "1.0.4"
+version = "1.0.5"
 description = "GasReport desktop application"
 authors = ["GasReport"]
 edition = "2021"

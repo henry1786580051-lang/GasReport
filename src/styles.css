@@ -476,6 +476,15 @@ h1 {
   gap: 14px;
 }
 
+.risk-detail-grid .alert-item {
+  min-height: 78px;
+}
+
+.risk-detail-grid .badge {
+  min-height: 24px;
+  line-height: 1;
+}
+
 .detail-subtitle {
   margin-bottom: 8px;
   color: #4a4a50;
@@ -812,6 +821,20 @@ h1 {
   color: var(--amber);
   background: var(--amber-soft);
   border-color: #f1d5a8;
+}
+
+.badge-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.badge.provisional {
+  color: #4f5f78;
+  background: #eef3f9;
+  border-color: #d5dfeb;
 }
 
 .bar-list {

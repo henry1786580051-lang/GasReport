@@ -12,6 +12,7 @@ import openpyxl
 ROOT = Path(__file__).resolve().parents[1]
 WORKBOOK_PATH = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else ROOT / "特气每日用量记录表2026年最新版.xlsx"
 OUTPUT_PATH = ROOT / "src" / "data.js"
+DATA_ALGORITHM_VERSION = 2
 GAS_MONITORING_RULES = {
     "SIF4-GC-01": {
         "mode": "pressure-meter",
@@ -119,9 +120,10 @@ def inferred_cylinder_change(
     return low_to_full_reset or full_recovery_reset or early_replacement_reset
 
 
-def excel_daily_consumption(
+def reconciled_daily_consumption(
     previous_value: float | None,
     current_value: float | None,
+    baseline_value: float | None,
     change_value: float,
     capacity: float | None,
     is_liquid_inventory: bool,
@@ -132,12 +134,22 @@ def excel_daily_consumption(
     if is_liquid_inventory:
         return previous_value + change_value - current_value
 
-    # Mirrors the Daily Consumtion formula while using the current S.G-FAB
-    # capacity value rather than a drifting spreadsheet cell reference.
-    normal_usage = max(previous_value - current_value, 0)
+    effective_baseline = baseline_value if baseline_value is not None else previous_value
     if not change_value or capacity is None or (monitoring_rule and monitoring_rule.get("mode") == "pressure-meter"):
-        return normal_usage
-    return normal_usage + change_value * previous_value + change_value * (capacity - current_value)
+        return max(effective_baseline - current_value, 0)
+    # Inventory balance supports one or more full cylinders added during the day.
+    return max(effective_baseline + change_value * capacity - current_value, 0)
+
+
+def reading_tolerance(unit: str, capacity: float | None, baseline: float | None) -> float:
+    normalized_unit = unit.lower()
+    if normalized_unit == "kg":
+        return max(0.5 if capacity is not None and capacity >= 100 else 0.1, (capacity or 0) * 0.002)
+    if normalized_unit == "t":
+        return 0.05
+    if normalized_unit == "psi":
+        return max(5, abs(baseline or 0) * 0.005)
+    return 0
 
 
 def status_for_reading(
@@ -274,6 +286,8 @@ def build_data() -> dict[str, Any]:
         )
 
         is_liquid_inventory = unit.lower() == "t" or "LIN" in gas_id.upper()
+        accepted_baseline = readings.get(reading_dates[0][0]) if reading_dates else None
+        pending_baseline: float | None = None
         for index in range(1, len(reading_dates)):
             day, current_col = reading_dates[index]
             previous_day, previous_col = reading_dates[index - 1]
@@ -289,22 +303,97 @@ def build_data() -> dict[str, Any]:
             accepted_recorded_change = recorded_change if not is_liquid_inventory and reading_indicates_change else 0.0
             inferred_change = not is_liquid_inventory and not recorded_change and reading_indicates_change
             change_value = recorded_change if is_liquid_inventory else accepted_recorded_change or (1.0 if inferred_change else 0.0)
+            calculation_baseline = accepted_baseline if accepted_baseline is not None else previous_value
+            raw_delta_consumption = (
+                max(previous_value - current_value, 0)
+                if previous_value is not None and current_value is not None
+                else None
+            )
 
             consumption: float | None = None
             calc_mode = "normal"
-            calculation_source = "inferred-excel-rule" if inferred_change else "excel-rule"
-            consumption = excel_daily_consumption(
-                previous_value, current_value, change_value, capacity, is_liquid_inventory, monitoring_rule
-            )
+            calculation_source = "inferred-cylinder-balance" if inferred_change else "reading-delta-rule"
+            pending_rise = 0.0
+            rise_status = "none"
             if is_liquid_inventory:
+                consumption = reconciled_daily_consumption(
+                    previous_value,
+                    current_value,
+                    calculation_baseline,
+                    change_value,
+                    capacity,
+                    True,
+                    monitoring_rule,
+                )
                 calc_mode = "liquid-fill"
+                calculation_source = "liquid-inventory-balance"
             elif change_value and capacity is not None:
+                calculation_baseline = previous_value if previous_value is not None else calculation_baseline
+                consumption = reconciled_daily_consumption(
+                    previous_value,
+                    current_value,
+                    calculation_baseline,
+                    change_value,
+                    capacity,
+                    False,
+                    monitoring_rule,
+                )
                 calc_mode = (
                     "pressure-meter-change"
                     if monitoring_rule and monitoring_rule.get("mode") == "pressure-meter"
                     else "inferred-cylinder-change" if inferred_change else "cylinder-change"
                 )
+                if not inferred_change:
+                    calculation_source = "confirmed-cylinder-balance"
+                accepted_baseline = current_value
+                pending_baseline = None
+            elif previous_value is None or current_value is None:
+                consumption = None
+            elif pending_baseline is not None and accepted_baseline is not None:
+                tolerance = reading_tolerance(unit, capacity, accepted_baseline)
+                if current_value <= accepted_baseline + tolerance:
+                    calculation_baseline = accepted_baseline
+                    consumption = max(accepted_baseline - current_value, 0)
+                    if current_value < accepted_baseline:
+                        accepted_baseline = current_value
+                    calculation_source = "reconciled-baseline-rule"
+                    rise_status = "rebound-resolved"
+                else:
+                    calculation_baseline = pending_baseline
+                    consumption = max(pending_baseline - current_value, 0)
+                    accepted_baseline = current_value if current_value < pending_baseline else pending_baseline
+                    calculation_source = "confirmed-rise-baseline"
+                    rise_status = "rise-confirmed"
+                pending_baseline = None
+            elif calculation_baseline is None:
+                consumption = 0
+                accepted_baseline = current_value
+            elif current_value > calculation_baseline:
+                rise = current_value - calculation_baseline
+                consumption = 0
+                if rise > reading_tolerance(unit, capacity, calculation_baseline):
+                    pending_baseline = current_value
+                    pending_rise = rise
+                    calculation_source = "pending-rise-rule"
+                    rise_status = "pending-rise"
+                else:
+                    calculation_source = "within-tolerance-rule"
+                    rise_status = "within-tolerance"
+                    accepted_baseline = current_value
+            else:
+                consumption = calculation_baseline - current_value
+                accepted_baseline = current_value
+                if calculation_baseline != previous_value:
+                    calculation_source = "reconciled-baseline-rule"
 
+            rebound_adjustment = (
+                max(raw_delta_consumption - consumption, 0)
+                if not is_liquid_inventory
+                and not change_value
+                and raw_delta_consumption is not None
+                and consumption is not None
+                else 0
+            )
             daily.append(
                 {
                     "date": day,
@@ -314,12 +403,18 @@ def build_data() -> dict[str, Any]:
                     "unit": unit,
                     "previousReading": round_value(previous_value),
                     "reading": round_value(current_value),
+                    "calculationBaseline": round_value(calculation_baseline),
+                    "rawDeltaConsumption": round_value(raw_delta_consumption),
                     "consumption": round_value(consumption),
+                    "reboundAdjustment": round_value(rebound_adjustment),
+                    "pendingRise": round_value(pending_rise),
+                    "riseStatus": rise_status,
                     "change": round_value(change_value),
                     "capacity": round_value(capacity),
                     "remains": round_value(remains),
                     "calcMode": calc_mode,
                     "calculationSource": calculation_source,
+                    "stability": "provisional" if day == latest_reading_date else "stable",
                 }
             )
 
@@ -339,8 +434,6 @@ def build_data() -> dict[str, Any]:
             expiry_status = "expired"
         elif days_left <= 30:
             expiry_status = "critical"
-        elif days_left <= 90:
-            expiry_status = "warning"
         else:
             expiry_status = "normal"
         inventory_rows.append(
@@ -384,9 +477,18 @@ def build_data() -> dict[str, Any]:
         "negativeConsumptionRows": sum(1 for value in consumption_values if value < 0),
         "missingConsumptionRows": sum(1 for row in daily if row["consumption"] is None),
         "missingStatusRows": sum(1 for row in gases if row["latestStatus"]["status"] == "none"),
+        "reboundAdjustedRows": sum(1 for row in daily if (row.get("reboundAdjustment") or 0) > 0),
+        "significantReboundRows": sum(
+            1
+            for row in daily
+            if (row.get("reboundAdjustment") or 0)
+            >= reading_tolerance(row["unit"], row.get("capacity"), row.get("calculationBaseline"))
+        ),
+        "provisionalRows": sum(1 for row in daily if row.get("stability") == "provisional"),
     }
 
     return {
+        "algorithmVersion": DATA_ALGORITHM_VERSION,
         "sourceWorkbook": WORKBOOK_PATH.name,
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "reportDate": report_date.isoformat(),

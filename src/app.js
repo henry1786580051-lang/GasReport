@@ -1,4 +1,5 @@
 (function () {
+  const DATA_ALGORITHM_VERSION = 2;
   let DATA = window.GAS_REPORT_DATA || createEmptyData();
   const ENCYCLOPEDIA = window.GAS_ENCYCLOPEDIA || { room: {}, profiles: [] };
 
@@ -9,6 +10,7 @@
   let feedbackTimer = null;
 
   const TARGET_WORKBOOK_PATTERN = /^特气每日用量记录表2026年最新版(?:\s*\(\d+\))?\.(xlsx|xlsm|xls)$/i;
+  const MAX_WORKBOOK_SIZE = 50 * 1024 * 1024;
   const GAS_MONITORING_RULES = {
     "SIF4-GC-01": {
       mode: "pressure-meter",
@@ -29,6 +31,7 @@
   function createEmptyData() {
     const today = localDateIso();
     return {
+      algorithmVersion: DATA_ALGORITHM_VERSION,
       sourceWorkbook: "未加载数据",
       generatedAt: new Date().toISOString(),
       reportDate: today,
@@ -59,6 +62,9 @@
         negativeConsumptionRows: 0,
         missingConsumptionRows: 0,
         missingStatusRows: 0,
+        reboundAdjustedRows: 0,
+        significantReboundRows: 0,
+        provisionalRows: 0,
       },
     };
   }
@@ -263,15 +269,25 @@
     return lowToFullReset || fullRecoveryReset || earlyReplacementReset;
   }
 
-  function excelDailyConsumption(previousValue, currentValue, changeValue, capacity, isLiquidInventory, monitoringRule = null) {
+  function reconciledDailyConsumption(previousValue, currentValue, baselineValue, changeValue, capacity, isLiquidInventory, monitoringRule = null) {
     if (previousValue === null || currentValue === null) return null;
     if (isLiquidInventory) return previousValue + changeValue - currentValue;
 
-    // Matches the Daily Consumtion worksheet formula while keeping the capacity
-    // lookup on the current S.G-FAB record instead of its drifting cell reference.
-    const normalUsage = Math.max(previousValue - currentValue, 0);
-    if (!changeValue || capacity === null || monitoringRule?.mode === "pressure-meter") return normalUsage;
-    return normalUsage + changeValue * previousValue + changeValue * (capacity - currentValue);
+    const effectiveBaseline = baselineValue ?? previousValue;
+    if (!changeValue || capacity === null || monitoringRule?.mode === "pressure-meter") {
+      return Math.max(effectiveBaseline - currentValue, 0);
+    }
+    // Inventory balance: remaining gas before the change + full cylinders added
+    // - gas remaining at the reading time. This also handles change counts > 1.
+    return Math.max(effectiveBaseline + changeValue * capacity - currentValue, 0);
+  }
+
+  function readingTolerance(unit, capacity, baseline) {
+    const normalizedUnit = String(unit || "").toLowerCase();
+    if (normalizedUnit === "kg") return Math.max(capacity && capacity >= 100 ? 0.5 : 0.1, (capacity || 0) * 0.002);
+    if (normalizedUnit === "t") return 0.05;
+    if (normalizedUnit === "psi") return Math.max(5, Math.abs(baseline || 0) * 0.005);
+    return 0;
   }
 
   function daysBetween(startIso, endIso) {
@@ -315,7 +331,6 @@
     if (daysLeft === null || daysLeft === undefined) return "none";
     if (daysLeft < 0) return "expired";
     if (daysLeft <= 30) return "critical";
-    if (daysLeft <= 90) return "warning";
     return "normal";
   }
 
@@ -349,6 +364,14 @@
         if (iso) readingDates.push({ date: iso, col: index });
       }
     });
+    if (readingDates.length < 2) {
+      throw new Error("Reading Taken 至少需要两个有效日期列");
+    }
+    for (let index = 1; index < readingDates.length; index += 1) {
+      if (readingDates[index].date <= readingDates[index - 1].date) {
+        throw new Error("Reading Taken 日期必须按时间递增且不能重复");
+      }
+    }
 
     const changeDateCols = new Map();
     (changeRows[1] || []).forEach((value, index) => {
@@ -389,6 +412,7 @@
     const gases = [];
     const daily = [];
     const corrections = new Map();
+    const seenGasNumbers = new Set();
 
     for (let r = 2; r < readingRows.length; r += 1) {
       const row = readingRows[r] || [];
@@ -396,6 +420,9 @@
       const unit = text(row[1]);
       const id = text(row[2]);
       if (no === null || !id) continue;
+      if (!unit) throw new Error(`${id} 缺少 Reading Taken 计量单位`);
+      if (seenGasNumbers.has(no)) throw new Error(`Reading Taken 存在重复编号：${no}`);
+      seenGasNumbers.add(no);
 
       const fab = fabByNo.get(no) || {};
       const capacity = fab.capacity ?? null;
@@ -421,6 +448,10 @@
       });
 
       const isLiquidInventory = unit.toLowerCase() === "t" || id.toUpperCase().includes("LIN");
+      let acceptedBaseline = readingDates.length
+        ? correctedReading(id, readingDates[0].date, numeric(row[readingDates[0].col]), corrections)
+        : null;
+      let pendingBaseline = null;
       for (let i = 1; i < readingDates.length; i += 1) {
         const current = readingDates[i];
         const previous = readingDates[i - 1];
@@ -435,19 +466,90 @@
         const acceptedRecordedChange = !isLiquidInventory && recordedChange && readingIndicatesChange ? recordedChange : 0;
         const inferredChange = !isLiquidInventory && !recordedChange && readingIndicatesChange;
         const changeValue = isLiquidInventory ? recordedChange : acceptedRecordedChange || (inferredChange ? 1 : 0);
+        let calculationBaseline = acceptedBaseline ?? previousValue;
+        const rawDeltaConsumption = previousValue === null || currentValue === null
+          ? null
+          : Math.max(previousValue - currentValue, 0);
         let consumption = null;
         let calcMode = "normal";
-        let calculationSource = inferredChange ? "inferred-excel-rule" : "excel-rule";
+        let calculationSource = inferredChange ? "inferred-cylinder-balance" : "reading-delta-rule";
+        let pendingRise = 0;
+        let riseStatus = "none";
 
-        consumption = excelDailyConsumption(previousValue, currentValue, changeValue, capacity, isLiquidInventory, monitoringRule);
-        if (isLiquidInventory) calcMode = "liquid-fill";
-        else if (changeValue && capacity !== null) {
+        if (isLiquidInventory) {
+          consumption = reconciledDailyConsumption(
+            previousValue,
+            currentValue,
+            calculationBaseline,
+            changeValue,
+            capacity,
+            true,
+            monitoringRule,
+          );
+          calcMode = "liquid-fill";
+          calculationSource = "liquid-inventory-balance";
+        } else if (changeValue && capacity !== null) {
+          calculationBaseline = previousValue ?? calculationBaseline;
+          consumption = reconciledDailyConsumption(
+            previousValue,
+            currentValue,
+            calculationBaseline,
+            changeValue,
+            capacity,
+            false,
+            monitoringRule,
+          );
           calcMode = monitoringRule?.mode === "pressure-meter"
             ? "pressure-meter-change"
             : inferredChange
               ? "inferred-cylinder-change"
               : "cylinder-change";
+          if (!inferredChange) calculationSource = "confirmed-cylinder-balance";
+          acceptedBaseline = currentValue;
+          pendingBaseline = null;
+        } else if (previousValue === null || currentValue === null) {
+          consumption = null;
+        } else if (pendingBaseline !== null && acceptedBaseline !== null) {
+          const tolerance = readingTolerance(unit, capacity, acceptedBaseline);
+          if (currentValue <= acceptedBaseline + tolerance) {
+            calculationBaseline = acceptedBaseline;
+            consumption = Math.max(acceptedBaseline - currentValue, 0);
+            if (currentValue < acceptedBaseline) acceptedBaseline = currentValue;
+            calculationSource = "reconciled-baseline-rule";
+            riseStatus = "rebound-resolved";
+          } else {
+            calculationBaseline = pendingBaseline;
+            consumption = Math.max(pendingBaseline - currentValue, 0);
+            acceptedBaseline = currentValue < pendingBaseline ? currentValue : pendingBaseline;
+            calculationSource = "confirmed-rise-baseline";
+            riseStatus = "rise-confirmed";
+          }
+          pendingBaseline = null;
+        } else if (calculationBaseline === null) {
+          consumption = 0;
+          acceptedBaseline = currentValue;
+        } else if (currentValue > calculationBaseline) {
+          const rise = currentValue - calculationBaseline;
+          consumption = 0;
+          if (rise > readingTolerance(unit, capacity, calculationBaseline)) {
+            pendingBaseline = currentValue;
+            pendingRise = rise;
+            calculationSource = "pending-rise-rule";
+            riseStatus = "pending-rise";
+          } else {
+            calculationSource = "within-tolerance-rule";
+            riseStatus = "within-tolerance";
+            acceptedBaseline = currentValue;
+          }
+        } else {
+          consumption = calculationBaseline - currentValue;
+          acceptedBaseline = currentValue;
+          if (calculationBaseline !== previousValue) calculationSource = "reconciled-baseline-rule";
         }
+
+        const reboundAdjustment = !isLiquidInventory && !changeValue && rawDeltaConsumption !== null && consumption !== null
+          ? Math.max(rawDeltaConsumption - consumption, 0)
+          : 0;
 
         daily.push({
           date: current.date,
@@ -457,14 +559,23 @@
           unit,
           previousReading: rounded(previousValue),
           reading: rounded(currentValue),
+          calculationBaseline: rounded(calculationBaseline),
+          rawDeltaConsumption: rounded(rawDeltaConsumption),
           consumption: rounded(consumption),
+          reboundAdjustment: rounded(reboundAdjustment),
+          pendingRise: rounded(pendingRise),
+          riseStatus,
           change: rounded(changeValue),
           capacity: rounded(capacity),
           remains: rounded(remains),
           calcMode,
           calculationSource,
+          stability: current.date === latestReadingDate ? "provisional" : "stable",
         });
       }
+    }
+    if (!gases.length || !daily.length) {
+      throw new Error("Reading Taken 未生成有效的气体或日用量数据");
     }
 
     const reportDate = localDateIso();
@@ -481,7 +592,6 @@
       if (daysLeft !== null) {
         if (daysLeft < 0) status = "expired";
         else if (daysLeft <= 30) status = "critical";
-        else if (daysLeft <= 90) status = "warning";
         else status = "normal";
       }
       inventory.push({
@@ -512,6 +622,7 @@
     );
 
     return {
+      algorithmVersion: DATA_ALGORITHM_VERSION,
       sourceWorkbook,
       generatedAt: new Date().toISOString(),
       reportDate,
@@ -542,6 +653,11 @@
         negativeConsumptionRows: daily.filter((row) => typeof row.consumption === "number" && row.consumption < 0).length,
         missingConsumptionRows: daily.filter((row) => row.consumption === null).length,
         missingStatusRows: gases.filter((gas) => gas.latestStatus.status === "none").length,
+        reboundAdjustedRows: daily.filter((row) => (row.reboundAdjustment || 0) > 0).length,
+        significantReboundRows: daily.filter(
+          (row) => (row.reboundAdjustment || 0) >= readingTolerance(row.unit, row.capacity, row.calculationBaseline),
+        ).length,
+        provisionalRows: daily.filter((row) => row.stability === "provisional").length,
       },
     };
   }
@@ -969,11 +1085,13 @@
   }
 
   function modeBadge(row) {
-    if (row.calcMode === "cylinder-change") return '<span class="badge change">换瓶</span>';
-    if (row.calcMode === "inferred-cylinder-change") return '<span class="badge change">换瓶</span>';
-    if (row.calcMode === "pressure-meter-change") return '<span class="badge change">换瓶（压力监测）</span>';
-    if (row.calcMode === "liquid-fill" && row.change) return '<span class="badge fill">充装</span>';
-    return '<span class="badge">常规</span>';
+    let primary = '<span class="badge">常规</span>';
+    if (row.calcMode === "cylinder-change") primary = '<span class="badge change">换瓶</span>';
+    else if (row.calcMode === "inferred-cylinder-change") primary = '<span class="badge change">换瓶</span>';
+    else if (row.calcMode === "pressure-meter-change") primary = '<span class="badge change">换瓶（压力监测）</span>';
+    else if (row.calcMode === "liquid-fill" && row.change) primary = '<span class="badge fill">充装</span>';
+    const provisional = row.stability === "provisional" ? '<span class="badge provisional">暂估</span>' : "";
+    return provisional ? `<span class="badge-group">${primary}${provisional}</span>` : primary;
   }
 
   function renderAlerts(items, emptyText) {
@@ -1170,7 +1288,7 @@
         icon: "hourglass",
         title: "保质期关注",
         note: `${expiryAlerts.length} 项`,
-        summary: "仅展示有库存、已过期或 90 天内到期的气体。",
+        summary: "仅展示有库存、已过期或 30 天内到期的气体。",
       },
       reading: {
         icon: "alert",
@@ -1567,8 +1685,10 @@
         badge: expiryBadge(item.status),
       }));
 
-    const readingAlerts = [...confirmedReadingCorrectionsForDate(state.date), ...readingAnomaliesForDate(state.date)]
-      .filter((item) => matchText(item.id));
+    const readingAlerts = [
+      ...confirmedReadingCorrectionsForDate(state.date),
+      ...readingAnomaliesForDate(state.date),
+    ].filter((item) => matchText(item.id));
     const healthAlerts = dataHealthAlerts(gasStatusRows).filter((item) => matchText(item.id));
     const changeRows = visibleLatest.filter((row) => ["cylinder-change", "inferred-cylinder-change", "pressure-meter-change"].includes(row.calcMode) || (row.calcMode === "liquid-fill" && row.change));
     const rankRows = visibleLatest.filter((row) => row.unit === state.overviewRankUnit);
@@ -2129,13 +2249,13 @@
             ${overviewDateSelect()}
           </div>
           <div class="status-strip">
-            <span class="source-chip"><span data-icon="hourglass"></span>90天内到期视为预警</span>
+            <span class="source-chip"><span data-icon="hourglass"></span>30天内到期视为预警</span>
             <span class="source-chip"><span data-icon="calendar"></span>基准日期 ${escapeHtml(state.date)}</span>
           </div>
         </div>
 
         <div class="summary-grid">
-          ${metricCard("保质期预警", watch.length, "有库存且90天内", "hourglass", watch.length ? "warning" : "")}
+          ${metricCard("保质期预警", watch.length, "有库存且30天内", "hourglass", watch.length ? "warning" : "")}
           ${metricCard("有库存气体", stocked.length, "库存数量大于0", "cylinder")}
           ${metricCard("无期限库存", noExpiry.length, "未设置保质期", "columns")}
           ${metricCard("库存合计", formatNumber(totalStock, 0), "按瓶/罐数量汇总", "layout")}
@@ -2880,6 +3000,10 @@
     try {
       const saved = await invokeTauri("load_saved_data");
       if (!saved) return false;
+      if (saved.algorithmVersion !== DATA_ALGORITHM_VERSION) {
+        setImportState("本地缓存使用旧算法，请重新导入或一键更新", true);
+        return false;
+      }
       DATA = saved;
       window.GAS_REPORT_DATA = saved;
       updateDerivedState();
@@ -2952,7 +3076,7 @@
   }
 
   async function chooseBackendSourceDirectory(status) {
-    sourceDirectoryInput.value = status?.sourceDirectory || backendSourceDirectory || "/Users/guwenhan/Desktop";
+    sourceDirectoryInput.value = status?.sourceDirectory || backendSourceDirectory || "";
     sourceDialog.hidden = false;
     window.setTimeout(() => {
       sourceDirectoryInput.focus();
@@ -2979,7 +3103,7 @@
       if (!response.ok || !payload.ok) {
         throw new Error(payload.error || `HTTP ${response.status}`);
       }
-      backendSourceDirectory = payload.sourceDirectory || status?.sourceDirectory || "已选择目录";
+      backendSourceDirectory = payload.sourceDirectory || backendSourceDirectory || "已选择目录";
       downloadDirectoryHandle = null;
       folderSnapshotFiles = [];
       const latest = payload.latestWorkbook;
@@ -3095,6 +3219,11 @@
     if (!file) return;
     if (!window.XLSX) {
       setImportState("Excel 解析库未加载", true);
+      return;
+    }
+    if (file.size > MAX_WORKBOOK_SIZE) {
+      setImportState("Excel 文件超过 50 MB，请精简后重新导入", true);
+      showFeedback("导入失败：文件超过 50 MB", "error");
       return;
     }
     const previousData = DATA;

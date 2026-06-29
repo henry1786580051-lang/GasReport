@@ -8,9 +8,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,10 +34,19 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Verify release privacy
+        run: npm run check:release-safety
 
       - name: Build frontend dist
         run: npm run build:tauri:dist
+
+      - name: Verify bundled data is empty
+        run: npm run check:release-safety
+
+      - name: Check Rust backend
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
@@ -42,25 +56,23 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 'GasReport ${{ github.ref_name }}'
           releaseBody: |
-            ## GasReport v1.0.0
+            ## GasReport ${{ github.ref_name }}
 
-            特气运行监控仪表盘 — 首次发布
+            本次更新重点提升用量计算可靠性、导入稳定性与本地数据隐私。
 
-            ### 下载安装
+            ### 主要更新
 
-            下载下方 `GasReport_1.0.0_x64-setup.exe`，双击运行即可安装使用。
+            - 增加回摆基线抵扣，避免读数短期回摆被重复计入用量
+            - 最新日期数据标记为暂估，后续读数到达后自动确认
+            - 保质期预警窗口统一调整为 30 天
+            - 修复待确认详情高度、抄表复核内容和来源目录回退故障
+            - Excel 导入增加体积、日期顺序、重复编号与空数据校验
+            - Windows 安装包强制使用空数据入口，不包含本地 Excel 解析结果
+            - 本地测试服务关闭跨域数据读取，避免其他网页访问本地运行数据
 
-            ### 功能
-            - 📊 特气运行一览 — 每日运行状态总览与优先级告警
-            - 📈 用量分析 — 按日/月/年粒度的趋势分析与热力图
-            - 🛢️ 气瓶状态 — 所有气柜当前读数与换瓶风险排序
-            - ⏳ 库存保质期 — 到期日追踪与预警
-            - 📚 气体百科 — 35+ 种特气知识库
+            ### 安装
 
-            ### 使用说明
-            1. 安装后打开 GasReport
-            2. 点击「导入 Excel」或「选择来源」加载特气数据
-            3. 应用会自动解析并展示所有分析视图
+            下载 Release 资产中的 Windows `.exe` 安装包并运行。应用首次启动为空数据状态，需要由用户在本机导入 Excel 或选择来源目录。
           releaseDraft: false
           prerelease: false
           args: '--target x86_64-pc-windows-msvc'

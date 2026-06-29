@@ -3,7 +3,13 @@ src-tauri/target/
 dist/
 .DS_Store
 *.log
+*.xlsx
+*.xls
+*.xlsm
+.env
+.env.*
 scripts/__pycache__/
 src-tauri/gen/
 # 敏感数据 - 仅本地使用，不上传到 GitHub
 src/data.js
+src/data.js.*

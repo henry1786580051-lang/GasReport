@@ -1,10 +1,11 @@
 {
   "name": "gasreport",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "type": "module",
   "scripts": {
     "build:tauri:dist": "node scripts/build_tauri_dist.mjs",
+    "check:release-safety": "node scripts/check_release_safety.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

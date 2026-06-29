@@ -5,6 +5,9 @@ use std::time::UNIX_EPOCH;
 use tauri::{ipc::Response, AppHandle, Manager};
 
 const TARGET_PREFIX: &str = "特气每日用量记录表2026年最新版";
+const DATA_ALGORITHM_VERSION: u64 = 2;
+const MAX_WORKBOOK_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_SAVED_DATA_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,7 +21,6 @@ struct AppConfig {
 #[serde(rename_all = "camelCase")]
 struct WorkbookInfo {
     name: String,
-    path: String,
     last_modified: u128,
     size: u64,
 }
@@ -62,13 +64,29 @@ fn read_config(app: &AppHandle) -> AppConfig {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+fn write_file_safely(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("无法创建目录：{error}"))?;
+    }
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, contents).map_err(|error| format!("无法写入临时文件：{error}"))?;
+    if let Err(first_error) = fs::rename(&temporary, path) {
+        // Windows cannot replace an existing file with rename. The completed
+        // temporary file is retained until the old cache has been removed.
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| format!("无法替换旧文件：{error}"))?;
+            fs::rename(&temporary, path).map_err(|error| format!("无法保存文件：{error}"))?;
+        } else {
+            return Err(format!("无法保存文件：{first_error}"));
+        }
+    }
+    Ok(())
+}
+
 fn write_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let path = config_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("无法创建配置目录：{error}"))?;
-    }
     let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
-    fs::write(path, text).map_err(|error| format!("无法写入配置：{error}"))
+    write_file_safely(&path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
 }
 
 fn is_target_workbook(path: &Path) -> bool {
@@ -104,7 +122,6 @@ fn workbook_info(path: &Path) -> Result<WorkbookInfo, String> {
             .and_then(|value| value.to_str())
             .unwrap_or_default()
             .to_string(),
-        path: path.to_string_lossy().to_string(),
         last_modified: modified,
         size: metadata.len(),
     })
@@ -170,19 +187,55 @@ fn read_latest_workbook(app: AppHandle) -> Result<Response, String> {
     let source = config
         .source_directory
         .ok_or_else(|| "尚未选择下载目录".to_string())?;
-    let latest = latest_workbook(&PathBuf::from(source))?.ok_or_else(|| "未找到特气每日用量记录表2026年最新版".to_string())?;
+    let latest = latest_workbook(&PathBuf::from(source))?
+        .ok_or_else(|| "未找到特气每日用量记录表2026年最新版".to_string())?;
+    let size = fs::metadata(&latest)
+        .map_err(|error| format!("无法读取 Excel 信息：{error}"))?
+        .len();
+    if size > MAX_WORKBOOK_BYTES {
+        return Err("Excel 文件超过 50 MB，请精简后重新导入".to_string());
+    }
     let bytes = fs::read(&latest).map_err(|error| format!("无法读取 Excel：{error}"))?;
     Ok(Response::new(bytes))
 }
 
+fn validate_parsed_data(data: &serde_json::Value) -> Result<(), String> {
+    if data
+        .get("algorithmVersion")
+        .and_then(|value| value.as_u64())
+        != Some(DATA_ALGORITHM_VERSION)
+    {
+        return Err("数据算法版本不受支持".to_string());
+    }
+    for key in ["gases", "daily", "inventory", "units", "months", "years"] {
+        if !data.get(key).is_some_and(serde_json::Value::is_array) {
+            return Err(format!("解析数据缺少有效字段：{key}"));
+        }
+    }
+    if data
+        .get("gases")
+        .and_then(|value| value.as_array())
+        .is_none_or(Vec::is_empty)
+        || data
+            .get("daily")
+            .and_then(|value| value.as_array())
+            .is_none_or(Vec::is_empty)
+    {
+        return Err("解析数据为空，拒绝覆盖本地缓存".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn save_parsed_data(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
+    validate_parsed_data(&data)?;
     let path = data_path(&app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("无法创建数据目录：{error}"))?;
-    }
     let text = serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?;
-    fs::write(path, text).map_err(|error| format!("无法保存解析数据：{error}"))?;
+    if text.len() > MAX_SAVED_DATA_BYTES {
+        return Err("解析数据超过 32 MB，拒绝写入本地缓存".to_string());
+    }
+    write_file_safely(&path, text.as_bytes())
+        .map_err(|error| format!("无法保存解析数据：{error}"))?;
 
     let mut config = read_config(&app);
     config.last_workbook_name = data
