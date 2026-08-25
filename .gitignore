@@ -8,7 +8,8 @@ dist/
 *.xlsm
 .env
 .env.*
-scripts/__pycache__/
+__pycache__/
+*.py[cod]
 src-tauri/gen/
 # 敏感数据 - 仅本地使用，不上传到 GitHub
 src/data.js

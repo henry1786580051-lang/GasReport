@@ -5,7 +5,7 @@ use std::time::UNIX_EPOCH;
 use tauri::{ipc::Response, AppHandle, Manager};
 
 const TARGET_PREFIX: &str = "特气每日用量记录表2026年最新版";
-const DATA_ALGORITHM_VERSION: u64 = 2;
+const DATA_ALGORITHM_VERSION: u64 = 4;
 const MAX_WORKBOOK_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_SAVED_DATA_BYTES: usize = 32 * 1024 * 1024;
 

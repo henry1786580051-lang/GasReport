@@ -1,5 +1,5 @@
 (function () {
-  const DATA_ALGORITHM_VERSION = 2;
+  const DATA_ALGORITHM_VERSION = 4;
   let DATA = window.GAS_REPORT_DATA || createEmptyData();
   const ENCYCLOPEDIA = window.GAS_ENCYCLOPEDIA || { room: {}, profiles: [] };
 
@@ -48,6 +48,7 @@
       daily: [],
       inventory: [],
       dataCorrections: [],
+      dataIssues: [],
       overview: {
         latestReadingDate: null,
         latestDailyDate: today,
@@ -64,7 +65,15 @@
         missingStatusRows: 0,
         reboundAdjustedRows: 0,
         significantReboundRows: 0,
+        fluctuationHeldRows: 0,
         provisionalRows: 0,
+        latestExpectedReadings: 0,
+        latestPopulatedReadings: 0,
+        latestMissingReadings: 0,
+        trailingBlankDateColumns: 0,
+        hardInvalidReadings: 0,
+        schemaMismatchRows: 0,
+        unmatchedChangeRecords: 0,
       },
     };
   }
@@ -238,6 +247,36 @@
     return correction.corrected;
   }
 
+  function normalizedId(value) {
+    return String(value || "").trim().toUpperCase().replace(/％/g, "%").replace(/\s+/g, "");
+  }
+
+  function percentile(values, ratio) {
+    if (!values.length) return null;
+    const ordered = [...values].sort((a, b) => a - b);
+    const position = (ordered.length - 1) * ratio;
+    const lower = Math.floor(position);
+    const upper = Math.min(lower + 1, ordered.length - 1);
+    const fraction = position - lower;
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction;
+  }
+
+  function measurementMode(unit, id) {
+    const normalizedUnit = String(unit || "").toLowerCase().replace(/³/g, "3");
+    if (normalizedUnit === "t" || String(id || "").toUpperCase().includes("LIN")) return "liquid-inventory";
+    if (["nm3", "m3"].includes(normalizedUnit)) return "cumulative-meter";
+    return "depleting-inventory";
+  }
+
+  function hardReadingIssue(value, unit, capacity, capacityUnit, monitoringRule) {
+    if (value === null) return null;
+    if (value < 0) return "读数不能为负数";
+    if (monitoringRule || capacity === null || capacity <= 0) return null;
+    if (String(unit || "").toLowerCase() !== String(capacityUnit || "").toLowerCase()) return null;
+    const upperRatio = String(unit || "").toLowerCase() === "psi" ? 1.3 : 1.5;
+    return value > capacity * upperRatio ? `读数超过满瓶值的 ${upperRatio.toFixed(1)} 倍` : null;
+  }
+
   function inferredCylinderChange(previousValue, currentValue, capacity, remains, monitoringRule = null) {
     if (monitoringRule?.mode === "pressure-meter") return false;
     if (previousValue === null || currentValue === null || capacity === null || capacity <= 0) return false;
@@ -269,6 +308,18 @@
     return lowToFullReset || fullRecoveryReset || earlyReplacementReset;
   }
 
+  function recordedCylinderChange(previousValue, currentValue, capacity, remains, monitoringRule = null) {
+    if (inferredCylinderChange(previousValue, currentValue, capacity, remains, monitoringRule)) return true;
+    if (monitoringRule?.mode === "pressure-meter") return false;
+    if (previousValue === null || currentValue === null || capacity === null || capacity <= 0) return false;
+    return (
+      currentValue > previousValue &&
+      currentValue >= capacity * 0.75 &&
+      currentValue <= capacity * 1.15 &&
+      currentValue - previousValue >= capacity * 0.2
+    );
+  }
+
   function reconciledDailyConsumption(previousValue, currentValue, baselineValue, changeValue, capacity, isLiquidInventory, monitoringRule = null) {
     if (previousValue === null || currentValue === null) return null;
     if (isLiquidInventory) return previousValue + changeValue - currentValue;
@@ -288,6 +339,51 @@
     if (normalizedUnit === "t") return 0.05;
     if (normalizedUnit === "psi") return Math.max(5, Math.abs(baseline || 0) * 0.005);
     return 0;
+  }
+
+  function adaptiveReadingTolerance(unit, capacity, baseline, orderedReadings, changeDays = new Set()) {
+    const positiveValues = orderedReadings.map((item) => item.value).filter((value) => typeof value === "number" && value > 0);
+    const reference = percentile(positiveValues, 0.5) || Math.abs(baseline || 0);
+    const baseTolerance = readingTolerance(unit, capacity, reference);
+    const rises = [];
+    for (let index = 1; index < orderedReadings.length; index += 1) {
+      const current = orderedReadings[index];
+      const previous = orderedReadings[index - 1].value;
+      if (changeDays.has(current.date) || previous === null || current.value === null || previous <= 0) continue;
+      const rise = current.value - previous;
+      const scale = capacity !== null && capacity > 0 ? capacity : Math.max(previous, reference, 1);
+      if (rise > 0 && rise < scale * 0.15) rises.push(rise);
+    }
+    if (rises.length < 10) return baseTolerance;
+    const observedP90 = percentile(rises, 0.9);
+    if (observedP90 === null) return baseTolerance;
+    const scale = capacity !== null && capacity > 0 ? capacity : Math.max(reference, 1);
+    const adaptiveCap = Math.max(baseTolerance, scale * 0.03);
+    return Math.max(baseTolerance, Math.min(observedP90, adaptiveCap));
+  }
+
+  function inventoryDepletionStep(baseline, current, tolerance) {
+    if (baseline === null) {
+      return { consumption: 0, baseline: current, source: "baseline-initialized", status: "none", pending: 0 };
+    }
+    const depletion = baseline - current;
+    if (depletion > tolerance) {
+      return { consumption: depletion, baseline: current, source: "conservation-baseline-rule", status: "none", pending: 0 };
+    }
+    if (depletion > 0) {
+      return { consumption: 0, baseline, source: "depletion-within-tolerance", status: "depletion-held", pending: depletion };
+    }
+    if (depletion < 0) {
+      const rise = -depletion;
+      return {
+        consumption: 0,
+        baseline,
+        source: rise > tolerance ? "rebound-held-rule" : "within-tolerance-rule",
+        status: rise > tolerance ? "rebound-held" : "within-tolerance",
+        pending: 0,
+      };
+    }
+    return { consumption: 0, baseline, source: "reading-delta-rule", status: "none", pending: 0 };
   }
 
   function daysBetween(startIso, endIso) {
@@ -357,13 +453,29 @@
     const fabRows = sheetRows(workbook, "S.G-FAB");
     const inventoryRows = sheetRows(workbook, "Cylinder Inventory");
 
-    const readingDates = [];
+    const readingDataRows = readingRows.slice(2).filter((row) => numeric(row?.[0]) !== null && text(row?.[2]));
+    const readingDateCandidates = [];
     (readingRows[1] || []).forEach((value, index) => {
       if (index >= 3) {
         const iso = excelDateToIso(value);
-        if (iso) readingDates.push({ date: iso, col: index });
+        if (iso) {
+          const populated = readingDataRows.filter((row) => numeric(row?.[index]) !== null).length;
+          readingDateCandidates.push({ date: iso, col: index, populated });
+        }
       }
     });
+    const minimumLatestPopulation = Math.max(1, Math.ceil(readingDataRows.length / 2));
+    let latestCandidateIndex = -1;
+    for (let index = readingDateCandidates.length - 1; index >= 0; index -= 1) {
+      if (readingDateCandidates[index].populated >= minimumLatestPopulation) {
+        latestCandidateIndex = index;
+        break;
+      }
+    }
+    if (latestCandidateIndex < 0) throw new Error("Reading Taken 没有达到最低完整度的有效日期列");
+    const readingDates = readingDateCandidates.slice(0, latestCandidateIndex + 1);
+    const latestPopulation = readingDateCandidates[latestCandidateIndex].populated;
+    const trailingBlankDateColumns = readingDateCandidates.length - latestCandidateIndex - 1;
     if (readingDates.length < 2) {
       throw new Error("Reading Taken 至少需要两个有效日期列");
     }
@@ -382,17 +494,23 @@
     });
 
     const fabByNo = new Map();
-    for (let r = 3; r < fabRows.length; r += 1) {
+    const fabById = new Map();
+    // SheetJS can omit leading empty rows, so identify data rows by content
+    // instead of relying on the workbook's visual row number.
+    for (let r = 0; r < fabRows.length; r += 1) {
       const row = fabRows[r] || [];
       const no = numeric(row[0]);
       const id = text(row[2]);
       if (no === null || !id) continue;
-      fabByNo.set(no, {
+      const item = {
+        no,
         unit: text(row[1]),
         gasCabinet: id,
         capacity: numeric(row[3]),
         remains: numeric(row[8]),
-      });
+      };
+      fabByNo.set(no, item);
+      fabById.set(normalizedId(id), item);
     }
 
     const changeByNo = new Map();
@@ -412,6 +530,7 @@
     const gases = [];
     const daily = [];
     const corrections = new Map();
+    const dataIssues = [];
     const seenGasNumbers = new Set();
 
     for (let r = 2; r < readingRows.length; r += 1) {
@@ -424,14 +543,90 @@
       if (seenGasNumbers.has(no)) throw new Error(`Reading Taken 存在重复编号：${no}`);
       seenGasNumbers.add(no);
 
-      const fab = fabByNo.get(no) || {};
+      const fabForNo = fabByNo.get(no);
+      const fabForId = fabById.get(normalizedId(id));
+      const fab = fabForId || {};
+      const metadataMatched = Boolean(fabForId);
+      if (fabForNo && normalizedId(fabForNo.gasCabinet) !== normalizedId(id)) {
+        dataIssues.push({
+          type: "schema-mismatch",
+          severity: "warning",
+          no,
+          id,
+          date: null,
+          unit,
+          message: `编号 ${no} 在 Reading Taken 与 S.G-FAB 中对应不同系统，未套用不匹配的容量配置。`,
+        });
+      } else if (fabForId && fabForId.no !== no) {
+        dataIssues.push({
+          type: "schema-mismatch",
+          severity: "warning",
+          no,
+          id,
+          date: null,
+          unit,
+          message: "气体名称已匹配，但两个工作表中的编号不一致。",
+        });
+      }
       const capacity = fab.capacity ?? null;
       const remains = fab.remains ?? null;
       const monitoringRule = GAS_MONITORING_RULES[id] || null;
       const switchValue = monitoringRule?.switchThreshold ?? remains;
-      const latest = latestReadingDate
-        ? correctedReading(id, latestReadingDate, numeric(row[readingDates.find((item) => item.date === latestReadingDate)?.col]), corrections)
-        : null;
+      const mode = measurementMode(unit, id);
+      const capacityUnit = monitoringRule?.capacityUnit || fab.unit || unit;
+      const rawReadings = new Map();
+      const readings = new Map();
+      for (const item of readingDates) {
+        const rawValue = correctedReading(id, item.date, numeric(row[item.col]), corrections);
+        rawReadings.set(item.date, rawValue);
+        const issue = hardReadingIssue(rawValue, unit, capacity, capacityUnit, monitoringRule);
+        if (issue) {
+          readings.set(item.date, null);
+          dataIssues.push({
+            type: "invalid-reading",
+            severity: "critical",
+            no,
+            id,
+            date: item.date,
+            unit,
+            reading: rounded(rawValue),
+            message: `${issue}，该值已从用量计算中隔离。`,
+          });
+        } else {
+          readings.set(item.date, rawValue);
+        }
+      }
+      const validPositive = Array.from(readings.values()).filter((value) => typeof value === "number" && value > 0);
+      let observedFull = capacity;
+      if (mode === "depleting-inventory" && !monitoringRule && capacity !== null && capacity > 0) {
+        const highValues = validPositive.filter((value) => value > capacity * 1.05);
+        const observedP95 = percentile(validPositive, 0.95);
+        if (highValues.length >= 10 && observedP95 !== null && observedP95 <= capacity * 1.25) {
+          observedFull = observedP95;
+          dataIssues.push({
+            type: "capacity-drift",
+            severity: "warning",
+            no,
+            id,
+            date: null,
+            unit,
+            reading: rounded(observedP95),
+            message: `历史高位读数长期高于满瓶设定 ${rounded(capacity)} ${capacityUnit}，换瓶识别暂按历史高位校准。`,
+          });
+        }
+      }
+      const latest = latestReadingDate ? readings.get(latestReadingDate) ?? null : null;
+      if (latestReadingDate && rawReadings.get(latestReadingDate) === null) {
+        dataIssues.push({
+          type: "missing-latest-reading",
+          severity: "warning",
+          no,
+          id,
+          date: latestReadingDate,
+          unit,
+          message: "最新日期缺少抄表读数，当日总量为不完整数据。",
+        });
+      }
       const status = readingStatus(latest, capacity, remains, monitoringRule);
 
       gases.push({
@@ -439,44 +634,157 @@
         id,
         unit,
         capacity: rounded(capacity),
-        capacityUnit: monitoringRule?.capacityUnit || fab.unit || unit,
+        capacityUnit,
         remains: rounded(switchValue),
         switchUnit: monitoringRule?.switchUnit || unit,
         monitoringMode: monitoringRule?.mode || "standard",
+        measurementMode: mode,
+        observedFullLevel: rounded(observedFull),
+        metadataMatched,
         latestReading: rounded(latest),
         latestStatus: status,
       });
 
-      const isLiquidInventory = unit.toLowerCase() === "t" || id.toUpperCase().includes("LIN");
-      let acceptedBaseline = readingDates.length
-        ? correctedReading(id, readingDates[0].date, numeric(row[readingDates[0].col]), corrections)
-        : null;
-      let pendingBaseline = null;
+      const isLiquidInventory = mode === "liquid-inventory";
+      const isCumulativeMeter = mode === "cumulative-meter";
+      let acceptedBaseline = readingDates.length ? readings.get(readingDates[0].date) ?? null : null;
+      const dayIndex = new Map(readingDates.map((item, index) => [item.date, index]));
+      const rawChanges = changeByNo.get(no) || new Map();
+      const adjustedChanges = new Map();
+      if (isLiquidInventory) {
+        for (const [day, value] of rawChanges.entries()) {
+          if (dayIndex.has(day)) adjustedChanges.set(day, { value, sourceDate: day, offset: 0 });
+        }
+      } else if (!isCumulativeMeter) {
+        const pendingChangeRecords = [];
+        for (const [recordedDay, value] of rawChanges.entries()) {
+          const index = dayIndex.get(recordedDay);
+          if (index !== undefined && index > 0) {
+            const previousDay = readingDates[index - 1].date;
+            if (recordedCylinderChange(readings.get(previousDay) ?? null, readings.get(recordedDay) ?? null, observedFull, remains, monitoringRule)) {
+              adjustedChanges.set(recordedDay, {value, sourceDate: recordedDay, offset: 0});
+              continue;
+            }
+          }
+          pendingChangeRecords.push({recordedDay, value, index});
+        }
+        for (const {recordedDay, value, index} of pendingChangeRecords) {
+          let targetDay = null;
+          if (index !== undefined) {
+            for (const candidateIndex of [index - 1, index + 1]) {
+              if (candidateIndex <= 0 || candidateIndex >= readingDates.length) continue;
+              const candidateDay = readingDates[candidateIndex].date;
+              const candidatePrevious = readingDates[candidateIndex - 1].date;
+              if (inferredCylinderChange(readings.get(candidatePrevious) ?? null, readings.get(candidateDay) ?? null, observedFull, remains, monitoringRule)) {
+                targetDay = candidateDay;
+                break;
+              }
+            }
+          }
+          if (!targetDay) {
+            dataIssues.push({
+              type: "unmatched-change-record",
+              severity: "warning",
+              no,
+              id,
+              date: recordedDay,
+              unit,
+              message: "操作记录与当日及相邻日期的读数变化不一致，未计入用量。",
+            });
+            continue;
+          }
+          if (adjustedChanges.has(targetDay)) {
+            dataIssues.push({
+              type: "duplicate-change-record",
+              severity: "warning",
+              no,
+              id,
+              date: recordedDay,
+              unit,
+              message: "相邻日期已有同一次换瓶记录，本条未重复计数。",
+            });
+            continue;
+          }
+          adjustedChanges.set(targetDay, { value, sourceDate: recordedDay, offset: index === undefined ? 0 : dayIndex.get(targetDay) - index });
+        }
+      }
+      const toleranceCapacity = String(unit || "").toLowerCase() === String(capacityUnit || "").toLowerCase() ? capacity : null;
+      const noiseTolerance = adaptiveReadingTolerance(
+        unit,
+        toleranceCapacity,
+        acceptedBaseline,
+        readingDates.map((item) => ({ date: item.date, value: readings.get(item.date) ?? null })),
+        new Set(adjustedChanges.keys()),
+      );
+      gases[gases.length - 1].noiseTolerance = rounded(noiseTolerance);
       for (let i = 1; i < readingDates.length; i += 1) {
         const current = readingDates[i];
         const previous = readingDates[i - 1];
-        const previousValue = correctedReading(id, previous.date, numeric(row[previous.col]), corrections);
-        const currentValue = correctedReading(id, current.date, numeric(row[current.col]), corrections);
-        const recordedChange = changeByNo.get(no)?.get(current.date) || 0;
+        const directPreviousValue = readings.get(previous.date) ?? null;
+        const previousValue = directPreviousValue ?? acceptedBaseline;
+        const currentValue = readings.get(current.date) ?? null;
+        const changeRecord = adjustedChanges.get(current.date) || {};
+        const recordedChange = Number(changeRecord.value || 0);
         const readingIndicatesChange =
-          !isLiquidInventory &&
-          inferredCylinderChange(previousValue, currentValue, capacity, remains, monitoringRule);
-        // Gas Change can be entered a day late or copied independently of the
-        // readings. For cylinders, only accept it when the reading reset agrees.
-        const acceptedRecordedChange = !isLiquidInventory && recordedChange && readingIndicatesChange ? recordedChange : 0;
-        const inferredChange = !isLiquidInventory && !recordedChange && readingIndicatesChange;
+          !isLiquidInventory && !isCumulativeMeter &&
+          inferredCylinderChange(previousValue, currentValue, observedFull, remains, monitoringRule);
+        const acceptedRecordedChange = !isLiquidInventory ? recordedChange : 0;
+        const inferredChange = !isLiquidInventory && !isCumulativeMeter && !recordedChange && readingIndicatesChange;
         const changeValue = isLiquidInventory ? recordedChange : acceptedRecordedChange || (inferredChange ? 1 : 0);
+        if (
+          mode === "depleting-inventory" && !changeValue && currentValue === 0 && previousValue !== null &&
+          capacity !== null && previousValue >= capacity * 0.25
+        ) {
+          dataIssues.push({
+            type: "sudden-zero",
+            severity: "warning",
+            no,
+            id,
+            date: current.date,
+            unit,
+            reading: 0,
+            message: "读数从较高余量直接降为 0，用量暂保留但建议核对停用、空瓶或抄表状态。",
+          });
+        }
         let calculationBaseline = acceptedBaseline ?? previousValue;
         const rawDeltaConsumption = previousValue === null || currentValue === null
           ? null
-          : Math.max(previousValue - currentValue, 0);
+          : isCumulativeMeter
+            ? Math.max(currentValue - previousValue, 0)
+            : Math.max(previousValue - currentValue, 0);
         let consumption = null;
         let calcMode = "normal";
         let calculationSource = inferredChange ? "inferred-cylinder-balance" : "reading-delta-rule";
         let pendingRise = 0;
+        let pendingDepletion = 0;
         let riseStatus = "none";
 
-        if (isLiquidInventory) {
+        if (currentValue === null) {
+          consumption = null;
+          calculationSource = "missing-or-invalid-reading";
+        } else if (isCumulativeMeter) {
+          if (previousValue === null) {
+            consumption = null;
+            calculationSource = "missing-meter-baseline";
+          } else if (currentValue >= previousValue) {
+            consumption = currentValue - previousValue;
+            acceptedBaseline = currentValue;
+            calculationSource = "cumulative-meter-delta";
+          } else {
+            consumption = null;
+            acceptedBaseline = currentValue;
+            calculationSource = "cumulative-meter-reset";
+            dataIssues.push({
+              type: "meter-reset",
+              severity: "warning",
+              no,
+              id,
+              date: current.date,
+              unit,
+              message: "累计流量计读数回退，需确认清零或回卷值后再计算。",
+            });
+          }
+        } else if (isLiquidInventory) {
           consumption = reconciledDailyConsumption(
             previousValue,
             currentValue,
@@ -489,13 +797,15 @@
           calcMode = "liquid-fill";
           calculationSource = "liquid-inventory-balance";
         } else if (changeValue && capacity !== null) {
-          calculationBaseline = previousValue ?? calculationBaseline;
+          // Settle any sub-tolerance depletion carried from preceding days
+          // before resetting the baseline to the replacement cylinder.
+          calculationBaseline = acceptedBaseline ?? previousValue;
           consumption = reconciledDailyConsumption(
             previousValue,
             currentValue,
             calculationBaseline,
             changeValue,
-            capacity,
+            observedFull,
             false,
             monitoringRule,
           );
@@ -506,45 +816,21 @@
               : "cylinder-change";
           if (!inferredChange) calculationSource = "confirmed-cylinder-balance";
           acceptedBaseline = currentValue;
-          pendingBaseline = null;
-        } else if (previousValue === null || currentValue === null) {
+        } else if (previousValue === null) {
           consumption = null;
-        } else if (pendingBaseline !== null && acceptedBaseline !== null) {
-          const tolerance = readingTolerance(unit, capacity, acceptedBaseline);
-          if (currentValue <= acceptedBaseline + tolerance) {
-            calculationBaseline = acceptedBaseline;
-            consumption = Math.max(acceptedBaseline - currentValue, 0);
-            if (currentValue < acceptedBaseline) acceptedBaseline = currentValue;
-            calculationSource = "reconciled-baseline-rule";
-            riseStatus = "rebound-resolved";
-          } else {
-            calculationBaseline = pendingBaseline;
-            consumption = Math.max(pendingBaseline - currentValue, 0);
-            acceptedBaseline = currentValue < pendingBaseline ? currentValue : pendingBaseline;
-            calculationSource = "confirmed-rise-baseline";
-            riseStatus = "rise-confirmed";
-          }
-          pendingBaseline = null;
-        } else if (calculationBaseline === null) {
+        } else if (calculationBaseline === null || (calculationBaseline <= 0 && currentValue > 0)) {
           consumption = 0;
           acceptedBaseline = currentValue;
-        } else if (currentValue > calculationBaseline) {
-          const rise = currentValue - calculationBaseline;
-          consumption = 0;
-          if (rise > readingTolerance(unit, capacity, calculationBaseline)) {
-            pendingBaseline = currentValue;
-            pendingRise = rise;
-            calculationSource = "pending-rise-rule";
-            riseStatus = "pending-rise";
-          } else {
-            calculationSource = "within-tolerance-rule";
-            riseStatus = "within-tolerance";
-            acceptedBaseline = currentValue;
-          }
+          calculationSource = "activation-baseline";
         } else {
-          consumption = calculationBaseline - currentValue;
-          acceptedBaseline = currentValue;
-          if (calculationBaseline !== previousValue) calculationSource = "reconciled-baseline-rule";
+          const step = inventoryDepletionStep(calculationBaseline, currentValue, noiseTolerance);
+          consumption = step.consumption;
+          acceptedBaseline = step.baseline;
+          calculationSource = step.source;
+          riseStatus = step.status;
+          pendingDepletion = step.pending;
+          pendingRise = Math.max(currentValue - calculationBaseline, 0);
+          if (directPreviousValue === null && consumption) calculationSource = "gap-reconciled-rule";
         }
 
         const reboundAdjustment = !isLiquidInventory && !changeValue && rawDeltaConsumption !== null && consumption !== null
@@ -559,13 +845,18 @@
           unit,
           previousReading: rounded(previousValue),
           reading: rounded(currentValue),
+          rawReading: rounded(rawReadings.get(current.date)),
           calculationBaseline: rounded(calculationBaseline),
           rawDeltaConsumption: rounded(rawDeltaConsumption),
           consumption: rounded(consumption),
           reboundAdjustment: rounded(reboundAdjustment),
           pendingRise: rounded(pendingRise),
+          pendingDepletion: rounded(pendingDepletion),
+          noiseTolerance: rounded(noiseTolerance),
           riseStatus,
           change: rounded(changeValue),
+          changeRecordedDate: changeRecord.sourceDate || null,
+          changeRecordOffset: changeRecord.offset ?? null,
           capacity: rounded(capacity),
           remains: rounded(remains),
           calcMode,
@@ -639,6 +930,7 @@
       daily,
       inventory,
       dataCorrections: Array.from(corrections.values()),
+      dataIssues,
       overview: {
         latestReadingDate,
         latestDailyDate: latestReadingDate,
@@ -655,9 +947,17 @@
         missingStatusRows: gases.filter((gas) => gas.latestStatus.status === "none").length,
         reboundAdjustedRows: daily.filter((row) => (row.reboundAdjustment || 0) > 0).length,
         significantReboundRows: daily.filter(
-          (row) => (row.reboundAdjustment || 0) >= readingTolerance(row.unit, row.capacity, row.calculationBaseline),
+          (row) => (row.reboundAdjustment || 0) >= (row.noiseTolerance || readingTolerance(row.unit, row.capacity, row.calculationBaseline)),
         ).length,
+        fluctuationHeldRows: daily.filter((row) => ["rebound-held", "depletion-held"].includes(row.riseStatus)).length,
         provisionalRows: daily.filter((row) => row.stability === "provisional").length,
+        latestExpectedReadings: readingDataRows.length,
+        latestPopulatedReadings: latestPopulation,
+        latestMissingReadings: Math.max(readingDataRows.length - latestPopulation, 0),
+        trailingBlankDateColumns,
+        hardInvalidReadings: dataIssues.filter((item) => item.type === "invalid-reading").length,
+        schemaMismatchRows: dataIssues.filter((item) => item.type === "schema-mismatch").length,
+        unmatchedChangeRecords: dataIssues.filter((item) => ["unmatched-change-record", "duplicate-change-record"].includes(item.type)).length,
       },
     };
   }
@@ -1687,9 +1987,10 @@
 
     const readingAlerts = [
       ...confirmedReadingCorrectionsForDate(state.date),
+      ...dataIssueAlertsForDate(state.date, ["invalid-reading", "missing-latest-reading", "meter-reset", "sudden-zero"]),
       ...readingAnomaliesForDate(state.date),
     ].filter((item) => matchText(item.id));
-    const healthAlerts = dataHealthAlerts(gasStatusRows).filter((item) => matchText(item.id));
+    const healthAlerts = dataHealthAlerts(gasStatusRows, state.date).filter((item) => matchText(item.id));
     const changeRows = visibleLatest.filter((row) => ["cylinder-change", "inferred-cylinder-change", "pressure-meter-change"].includes(row.calcMode) || (row.calcMode === "liquid-fill" && row.change));
     const rankRows = visibleLatest.filter((row) => row.unit === state.overviewRankUnit);
     const priorityOrder = { critical: 0, expired: 0, warning: 1 };
@@ -1909,7 +2210,8 @@
       .map((row) => ({ row, next: nextByNo.get(row.no), gas: gasByNo.get(row.no) }))
       .filter(({ gas }) => gas && gas.monitoringMode !== "pressure-meter" && rowIsNotLiquid(gas))
       .filter(({ row, next, gas }) => {
-        const outsideConfiguredRange = gas.capacity !== null && row.reading > gas.capacity * 1.05;
+        const upperRatio = row.unit === "psi" ? 1.3 : 1.5;
+        const outsideConfiguredRange = gas.capacity !== null && gas.capacityUnit === row.unit && row.reading > gas.capacity * upperRatio;
         if (outsideConfiguredRange) return true;
         if (!next || next.reading === null || next.change) return false;
         const expected = (row.previousReading + next.reading) / 2;
@@ -1921,7 +2223,8 @@
         return deviation >= spikeLimit && continuity <= returnLimit;
       })
       .map(({ row, next, gas }) => {
-        const outsideConfiguredRange = gas.capacity !== null && row.reading > gas.capacity * 1.05;
+        const upperRatio = row.unit === "psi" ? 1.3 : 1.5;
+        const outsideConfiguredRange = gas.capacity !== null && gas.capacityUnit === row.unit && row.reading > gas.capacity * upperRatio;
         const adjacentReadings = next
           ? ` / 前日 ${formatValue(row.previousReading, row.unit)} / 次日 ${formatValue(next.reading, row.unit)}`
           : ` / 前日 ${formatValue(row.previousReading, row.unit)}`;
@@ -1947,15 +2250,28 @@
       }));
   }
 
+  function dataIssueAlertsForDate(day, types) {
+    return (DATA.dataIssues || [])
+      .filter((item) => item.date === day && types.includes(item.type))
+      .map((item) => ({
+        id: item.id || `编号 ${item.no}`,
+        status: item.severity === "critical" ? "critical" : "warning",
+        meta: item.reading === undefined || item.reading === null
+          ? item.message
+          : `${formatValue(item.reading, item.unit)} / ${item.message}`,
+        badge: `<span class="badge ${item.severity === "critical" ? "critical" : "warning"}">${item.type === "invalid-reading" ? "已隔离" : "待确认"}</span>`,
+      }));
+  }
+
   function rowIsNotLiquid(gas) {
     return gas.unit.toLowerCase() !== "t" && !gas.id.toUpperCase().includes("LIN");
   }
 
-  function dataHealthAlerts(gases) {
-    return gases
+  function dataHealthAlerts(gases, day) {
+    const configurationAlerts = gases
       .filter((gas) => gas.latestReading !== null && gas.latestReading !== 0 && gas.monitoringMode !== "pressure-meter")
       .flatMap((gas) => {
-        if (rowIsNotLiquid(gas) && (gas.capacity === null || gas.remains === null)) {
+        if (gas.measurementMode === "depleting-inventory" && (gas.capacity === null || gas.remains === null)) {
           return [{
             id: gas.id,
             kind: "配置缺失",
@@ -1966,6 +2282,17 @@
         }
         return [];
       });
+    const issueAlerts = (DATA.dataIssues || [])
+      .filter((item) => ["schema-mismatch", "capacity-drift", "unmatched-change-record", "duplicate-change-record"].includes(item.type))
+      .filter((item) => item.date === null || item.date === day)
+      .map((item) => ({
+        id: item.id || `编号 ${item.no}`,
+        kind: item.type === "capacity-drift" ? "配置偏差" : item.type === "schema-mismatch" ? "表格关联" : "操作记录",
+        status: item.severity === "critical" ? "critical" : "warning",
+        meta: item.message,
+        badge: `<span class="badge warning">${item.type === "capacity-drift" ? "配置待核对" : "数据待确认"}</span>`,
+      }));
+    return [...configurationAlerts, ...issueAlerts];
   }
 
   function renderUsage() {
