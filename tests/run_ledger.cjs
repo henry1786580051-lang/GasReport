@@ -15,7 +15,8 @@ for (const name of ['src/vendor/xlsx.full.min.js', 'src/data-contract.js', 'src/
   vm.runInContext(fs.readFileSync(path.join(root, name), 'utf8'), context);
 }
 context.window.XLSX = context.XLSX;
-const source = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8');
+// Git can check out CRLF on Windows; entry-point instrumentation uses LF.
+const source = fs.readFileSync(path.join(root, 'src/app.js'), 'utf8').replace(/\r\n/g, '\n');
 if (!source.includes('  init();\n})();')) throw new Error('Application entry point changed; update the test harness');
 vm.runInContext(source.replace('  init();\n})();', `
   window.testHelpers = [inferredCylinderChange, recordedCylinderChange, adaptiveReadingTolerance];

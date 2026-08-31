@@ -98,6 +98,8 @@ npm run tauri:build
 
 macOS Apple Silicon 的 DMG 位于 `src-tauri/target/release/bundle/dmg/`。Windows 安装包由 GitHub Release 提供。
 
+macOS 构建默认采用 [Tauri Ad-Hoc 签名](https://v2.tauri.app/distribute/sign/macos/#ad-hoc-signing)，用于校验应用包完整性，不等同于 Developer ID 签名或 Apple 公证。当前 Windows 包也未使用商业代码签名，安装时系统可能提示来源验证。
+
 ## Excel 工作表要求
 
 | 工作表 | 读取内容 |
