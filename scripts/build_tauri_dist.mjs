@@ -1,27 +1,35 @@
 import { cp, mkdir, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dist = join(root, "dist");
 
-const entries = [
+export const entries = [
   ["index.html", "index.html"],
   ["src/app.js", "src/app.js"],
+  ["src/data-contract.js", "src/data-contract.js"],
+  ["src/data-store.js", "src/data-store.js"],
+  ["src/consumption-engine.js", "src/consumption-engine.js"],
   ["src/styles.css", "src/styles.css"],
   ["src/vendor/xlsx.full.min.js", "src/vendor/xlsx.full.min.js"],
   ["src/vendor/echarts.min.js", "src/vendor/echarts.min.js"],
   ["src/encyclopedia-data.js", "src/encyclopedia-data.js"],
 ];
 
-await rm(dist, { recursive: true, force: true });
+export const emptyData = "window.GAS_REPORT_DATA = null;\n";
 
-for (const [source, target] of entries) {
-  const targetPath = join(dist, target);
-  await mkdir(dirname(targetPath), { recursive: true });
-  await cp(join(root, source), targetPath);
+async function build() {
+  await rm(dist, { recursive: true, force: true });
+
+  for (const [source, target] of entries) {
+    const targetPath = join(dist, target);
+    await mkdir(dirname(targetPath), { recursive: true });
+    await cp(join(root, source), targetPath);
+  }
+
+  // Legacy caches are never copied, even if they still exist in the workspace.
+  await writeFile(join(dist, "src", "data.js"), emptyData, "utf8");
 }
 
-// src/data.js is a local runtime cache and may contain production readings.
-// Desktop bundles always start empty, regardless of the developer's workspace.
-await writeFile(join(dist, "src", "data.js"), "window.GAS_REPORT_DATA = null;\n", "utf8");
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await build();

@@ -1,20 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tauri::{ipc::Response, AppHandle, Manager};
+mod data_contract;
+mod local_store;
+use local_store::{atomic_write, lock_file, LocalStore, SaveResult, Snapshot};
 
 const TARGET_PREFIX: &str = "特气每日用量记录表2026年最新版";
-const DATA_ALGORITHM_VERSION: u64 = 4;
 const MAX_WORKBOOK_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_SAVED_DATA_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppConfig {
     source_directory: Option<String>,
-    last_workbook_name: Option<String>,
-    last_imported_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -32,6 +32,7 @@ struct AppStatus {
     source_directory: Option<String>,
     latest_workbook: Option<WorkbookInfo>,
     has_saved_data: bool,
+    warning: Option<String>,
 }
 
 fn app_config_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -58,35 +59,20 @@ fn read_config(app: &AppHandle) -> AppConfig {
     let Ok(path) = config_path(app) else {
         return AppConfig::default();
     };
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return AppConfig::default();
     };
+    let mut text = String::new();
+    if file.take(1024 * 1024).read_to_string(&mut text).is_err() {
+        return AppConfig::default();
+    }
     serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn write_file_safely(path: &Path, contents: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("无法创建目录：{error}"))?;
-    }
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, contents).map_err(|error| format!("无法写入临时文件：{error}"))?;
-    if let Err(first_error) = fs::rename(&temporary, path) {
-        // Windows cannot replace an existing file with rename. The completed
-        // temporary file is retained until the old cache has been removed.
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| format!("无法替换旧文件：{error}"))?;
-            fs::rename(&temporary, path).map_err(|error| format!("无法保存文件：{error}"))?;
-        } else {
-            return Err(format!("无法保存文件：{first_error}"));
-        }
-    }
-    Ok(())
 }
 
 fn write_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     let path = config_path(app)?;
     let text = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
-    write_file_safely(&path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
+    atomic_write(&path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
 }
 
 fn is_target_workbook(path: &Path) -> bool {
@@ -103,9 +89,15 @@ fn is_target_workbook(path: &Path) -> bool {
     }
     let stem = name.rsplit_once('.').map(|pair| pair.0).unwrap_or(name);
     stem == TARGET_PREFIX
-        || (stem.starts_with(TARGET_PREFIX)
-            && stem[TARGET_PREFIX.len()..].trim_start().starts_with('(')
-            && stem.trim_end().ends_with(')'))
+        || stem.strip_prefix(TARGET_PREFIX).is_some_and(|suffix| {
+            suffix
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+                })
+        })
 }
 
 fn workbook_info(path: &Path) -> Result<WorkbookInfo, String> {
@@ -134,7 +126,7 @@ fn matching_workbooks(directory: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).map_err(|error| format!("无法读取目录：{error}"))? {
         let path = entry.map_err(|error| error.to_string())?.path();
-        if path.is_file() && is_target_workbook(&path) {
+        if is_target_workbook(&path) && path.is_file() {
             files.push(path);
         }
     }
@@ -152,112 +144,111 @@ fn latest_workbook(directory: &Path) -> Result<Option<PathBuf>, String> {
     Ok(matching_workbooks(directory)?.into_iter().next())
 }
 
-#[tauri::command]
-fn get_app_status(app: AppHandle) -> Result<AppStatus, String> {
-    let config = read_config(&app);
-    let latest = config
+fn app_status(app: &AppHandle) -> Result<AppStatus, String> {
+    let config = read_config(app);
+    let lookup = config
         .source_directory
         .as_deref()
-        .map(PathBuf::from)
-        .and_then(|directory| latest_workbook(&directory).ok().flatten())
-        .and_then(|path| workbook_info(&path).ok());
+        .map(|directory| {
+            latest_workbook(Path::new(directory))?
+                .map(|path| workbook_info(&path))
+                .transpose()
+        })
+        .transpose();
+    let (latest, warning) = match lookup {
+        Ok(value) => (value.flatten(), None),
+        Err(error) => (None, Some(error)),
+    };
     Ok(AppStatus {
         ok: true,
         source_directory: config.source_directory,
         latest_workbook: latest,
-        has_saved_data: data_path(&app).map(|path| path.exists()).unwrap_or(false),
+        has_saved_data: data_path(app).map(|path| path.exists()).unwrap_or(false),
+        warning,
     })
 }
 
 #[tauri::command]
-fn set_source_directory(app: AppHandle, path: String) -> Result<AppStatus, String> {
-    let directory = PathBuf::from(path.trim());
-    if !directory.exists() || !directory.is_dir() {
-        return Err(format!("不是有效目录：{}", directory.display()));
-    }
-    let mut config = read_config(&app);
-    config.source_directory = Some(directory.to_string_lossy().to_string());
-    write_config(&app, &config)?;
-    get_app_status(app)
+async fn get_app_status(app: AppHandle) -> Result<AppStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app_status(&app))
+        .await
+        .map_err(|error| format!("读取来源任务未完成：{error}"))?
 }
 
 #[tauri::command]
-fn read_latest_workbook(app: AppHandle) -> Result<Response, String> {
-    let config = read_config(&app);
-    let source = config
-        .source_directory
-        .ok_or_else(|| "尚未选择下载目录".to_string())?;
-    let latest = latest_workbook(&PathBuf::from(source))?
-        .ok_or_else(|| "未找到特气每日用量记录表2026年最新版".to_string())?;
-    let size = fs::metadata(&latest)
-        .map_err(|error| format!("无法读取 Excel 信息：{error}"))?
-        .len();
-    if size > MAX_WORKBOOK_BYTES {
-        return Err("Excel 文件超过 50 MB，请精简后重新导入".to_string());
-    }
-    let bytes = fs::read(&latest).map_err(|error| format!("无法读取 Excel：{error}"))?;
-    Ok(Response::new(bytes))
-}
-
-fn validate_parsed_data(data: &serde_json::Value) -> Result<(), String> {
-    if data
-        .get("algorithmVersion")
-        .and_then(|value| value.as_u64())
-        != Some(DATA_ALGORITHM_VERSION)
-    {
-        return Err("数据算法版本不受支持".to_string());
-    }
-    for key in ["gases", "daily", "inventory", "units", "months", "years"] {
-        if !data.get(key).is_some_and(serde_json::Value::is_array) {
-            return Err(format!("解析数据缺少有效字段：{key}"));
+async fn set_source_directory(app: AppHandle, path: String) -> Result<AppStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = PathBuf::from(path.trim());
+        if !directory.exists() || !directory.is_dir() {
+            return Err(format!("不是有效目录：{}", directory.display()));
         }
-    }
-    if data
-        .get("gases")
-        .and_then(|value| value.as_array())
-        .is_none_or(Vec::is_empty)
-        || data
-            .get("daily")
-            .and_then(|value| value.as_array())
-            .is_none_or(Vec::is_empty)
-    {
-        return Err("解析数据为空，拒绝覆盖本地缓存".to_string());
-    }
-    Ok(())
+        let _lock = lock_file(&config_path(&app)?.with_extension("lock"))?;
+        let mut config = read_config(&app);
+        config.source_directory = Some(directory.to_string_lossy().to_string());
+        write_config(&app, &config)?;
+        app_status(&app)
+    })
+    .await
+    .map_err(|error| format!("保存来源任务未完成：{error}"))?
 }
 
 #[tauri::command]
-fn save_parsed_data(app: AppHandle, data: serde_json::Value) -> Result<(), String> {
-    validate_parsed_data(&data)?;
-    let path = data_path(&app)?;
-    let text = serde_json::to_string_pretty(&data).map_err(|error| error.to_string())?;
-    if text.len() > MAX_SAVED_DATA_BYTES {
-        return Err("解析数据超过 32 MB，拒绝写入本地缓存".to_string());
-    }
-    write_file_safely(&path, text.as_bytes())
-        .map_err(|error| format!("无法保存解析数据：{error}"))?;
-
-    let mut config = read_config(&app);
-    config.last_workbook_name = data
-        .get("sourceWorkbook")
-        .and_then(|value| value.as_str())
-        .map(|value| value.to_string());
-    config.last_imported_at = data
-        .get("generatedAt")
-        .and_then(|value| value.as_str())
-        .map(|value| value.to_string());
-    write_config(&app, &config)
+async fn read_latest_workbook(app: AppHandle) -> Result<Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = read_config(&app);
+        let source = config
+            .source_directory
+            .ok_or_else(|| "尚未选择下载目录".to_string())?;
+        let latest = latest_workbook(&PathBuf::from(source))?
+            .ok_or_else(|| "未找到特气每日用量记录表2026年最新版".to_string())?;
+        let size = fs::metadata(&latest)
+            .map_err(|error| format!("无法读取 Excel 信息：{error}"))?
+            .len();
+        if size > MAX_WORKBOOK_BYTES {
+            return Err("Excel 文件超过 50 MB，请精简后重新导入".to_string());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&latest)
+            .map_err(|error| format!("无法读取 Excel：{error}"))?
+            .take(MAX_WORKBOOK_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_WORKBOOK_BYTES {
+            return Err("Excel 文件超过 50 MB，请精简后重新导入".to_string());
+        }
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(|error| format!("读取表格任务未完成：{error}"))?
 }
 
 #[tauri::command]
-fn load_saved_data(app: AppHandle) -> Result<Option<serde_json::Value>, String> {
-    let path = data_path(&app)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(path).map_err(|error| format!("无法读取本地数据：{error}"))?;
-    let data = serde_json::from_str(&text).map_err(|error| format!("本地数据格式错误：{error}"))?;
-    Ok(Some(data))
+async fn save_parsed_data(
+    app: AppHandle,
+    data: serde_json::Value,
+    expected_revision: u64,
+) -> Result<SaveResult, String> {
+    // Validation, lock waits and disk I/O must not block the window's event loop.
+    tauri::async_runtime::spawn_blocking(move || {
+        LocalStore {
+            path: data_path(&app)?,
+        }
+        .save(data, expected_revision)
+    })
+    .await
+    .map_err(|error| format!("保存任务未完成：{error}"))?
+}
+
+#[tauri::command]
+async fn load_saved_data(app: AppHandle) -> Result<Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        LocalStore {
+            path: data_path(&app)?,
+        }
+        .load()
+    })
+    .await
+    .map_err(|error| format!("加载任务未完成：{error}"))?
 }
 
 pub fn run() {
@@ -273,4 +264,26 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running GasReport");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn workbook_names_match_browser_rules() {
+        for name in [
+            format!("{TARGET_PREFIX}.xlsx"),
+            format!("{TARGET_PREFIX} (2).XLSX"),
+        ] {
+            assert!(is_target_workbook(Path::new(&name)));
+        }
+        for name in [
+            format!("{TARGET_PREFIX}(backup).xlsx"),
+            format!("~${TARGET_PREFIX}.xlsx"),
+            format!("{TARGET_PREFIX}() .xlsx"),
+            format!("{TARGET_PREFIX}(2)extra.xlsx"),
+        ] {
+            assert!(!is_target_workbook(Path::new(&name)));
+        }
+    }
 }

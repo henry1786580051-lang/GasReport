@@ -823,6 +823,29 @@ h1 {
   border-color: #f1d5a8;
 }
 
+.ledger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ledger-review { width: 32px; height: 32px; flex: 0 0 32px; }
+.change-record { grid-template-columns: auto minmax(0, 1fr); align-items: start; row-gap: 8px; }
+.change-record > .ledger-actions { grid-column: 2; justify-content: flex-start; }
+.ledger-period { display: block; color: #737373; font-size: 11px; white-space: normal; margin-top: 4px; }
+.activity-cell.unconfirmed { background: #fff2de; outline: 1px dashed #b48b55; outline-offset: -1px; }
+.ledger-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 24px; border: 1px solid #dedee0; border-radius: 8px; color: #252525; background: #fff; box-sizing: border-box; }
+.ledger-dialog::backdrop { background: rgb(0 0 0 / 24%); backdrop-filter: blur(3px); }
+.ledger-dialog h2 { margin: 0 0 12px; font-size: 20px; }
+.ledger-subject { font-weight: 600; overflow-wrap: anywhere; }
+.ledger-facts { color: #74747a; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.ledger-field { display: grid; gap: 8px; margin: 18px 0; font-size: 13px; }
+.ledger-field[hidden] { display: none; }
+.ledger-field select, .ledger-field input { box-sizing: border-box; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid #d7d7da; border-radius: 6px; background: #fff; color: #252525; font: inherit; }
+#ledgerError { color: #b74040; font-size: 13px; }
+
 .badge-group {
   display: inline-flex;
   align-items: center;
@@ -964,12 +987,14 @@ h1 {
   background: rgba(37, 99, 235, var(--heat));
 }
 
-.activity-cell:hover {
+.activity-cell:hover,
+.activity-cell:focus-visible {
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
   transform: scale(1.08);
 }
 
-.activity-cell:hover::after {
+.activity-cell:hover::after,
+.activity-cell:focus-visible::after {
   position: absolute;
   bottom: calc(100% + 8px);
   left: 50%;
@@ -987,10 +1012,12 @@ h1 {
   line-height: 1.35;
   pointer-events: none;
   transform: translateX(-50%) scale(0.98);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.activity-cell:hover::before {
+.activity-cell:hover::before,
+.activity-cell:focus-visible::before {
   position: absolute;
   bottom: calc(100% + 3px);
   left: 50%;
@@ -1003,25 +1030,31 @@ h1 {
   transform: translateX(-50%) rotate(45deg);
 }
 
-.activity-cell.edge-start:hover::after {
+.activity-cell.edge-start:hover::after,
+.activity-cell.edge-start:focus-visible::after {
   left: 0;
   transform: translateX(0) scale(0.98);
 }
 
-.activity-cell.edge-start:hover::before {
+.activity-cell.edge-start:hover::before,
+.activity-cell.edge-start:focus-visible::before {
   left: 6px;
   transform: rotate(45deg);
 }
 
 .activity-cell.edge-end:hover::after,
-.activity-cell.edge-right:hover::after {
+.activity-cell.edge-right:hover::after,
+.activity-cell.edge-end:focus-visible::after,
+.activity-cell.edge-right:focus-visible::after {
   right: 0;
   left: auto;
   transform: translateX(0) scale(0.98);
 }
 
 .activity-cell.edge-end:hover::before,
-.activity-cell.edge-right:hover::before {
+.activity-cell.edge-right:hover::before,
+.activity-cell.edge-end:focus-visible::before,
+.activity-cell.edge-right:focus-visible::before {
   right: 6px;
   left: auto;
   transform: rotate(45deg);

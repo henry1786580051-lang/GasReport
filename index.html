@@ -98,10 +98,33 @@
       </section>
     </div>
 
+    <dialog class="ledger-dialog" id="ledgerDialog" aria-labelledby="ledgerTitle">
+      <form id="ledgerForm">
+        <h2 id="ledgerTitle">数据核对</h2>
+        <p id="ledgerSubject" class="ledger-subject"></p>
+        <p id="ledgerFacts" class="ledger-facts"></p>
+        <label class="ledger-field" for="ledgerAction"><span>核对结果</span><select id="ledgerAction"></select></label>
+        <div id="ledgerChangeFields" hidden>
+          <p id="ledgerChangeRecord" class="ledger-facts"></p>
+          <label class="ledger-field" for="ledgerChangeQuantity"><span>换瓶数量（瓶）</span><input id="ledgerChangeQuantity" type="number" min="1" step="1" /></label>
+          <label class="ledger-field" for="ledgerChangeDate"><span>换瓶所属读数日</span><select id="ledgerChangeDate"></select></label>
+        </div>
+        <label class="ledger-field" id="ledgerResidualField" for="ledgerResidual" hidden><span id="ledgerResidualLabel">实际退瓶余量</span><input id="ledgerResidual" type="number" min="0" step="0.000001" /></label>
+        <p id="ledgerConsequence" class="ledger-facts"></p>
+        <p id="ledgerError" role="alert"></p>
+        <div class="source-dialog-actions">
+          <button class="dialog-button secondary" id="ledgerCancel" type="button">取消</button>
+          <button class="dialog-button primary" id="ledgerSave" type="submit">保存核对</button>
+        </div>
+      </form>
+    </dialog>
+
     <script src="./src/vendor/xlsx.full.min.js"></script>
     <script src="./src/vendor/echarts.min.js"></script>
-    <script src="./src/data.js?v=20260621-default-20"></script>
+    <script src="./src/data-contract.js?v=6"></script>
+    <script src="./src/data-store.js?v=6"></script>
     <script src="./src/encyclopedia-data.js?v=20260621-knowledge-base"></script>
-    <script src="./src/app.js?v=20260621-encyclopedia"></script>
+    <script src="./src/consumption-engine.js?v=6"></script>
+    <script src="./src/app.js?v=20260831-reviewed"></script>
   </body>
 </html>

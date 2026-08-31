@@ -14,3 +14,5 @@ src-tauri/gen/
 # 敏感数据 - 仅本地使用，不上传到 GitHub
 src/data.js
 src/data.js.*
+.gasreport/
+*.corrupt-*

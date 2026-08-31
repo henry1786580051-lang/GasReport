@@ -1,0 +1,328 @@
+"""Causal consumption ledger. Unknown readings never become zero consumption."""
+
+from copy import deepcopy
+from datetime import date, timedelta
+from math import isfinite
+from statistics import median
+
+
+def quantize(value):
+    return None if value is None else round(float(value), 6)
+
+
+def canonical_id(value):
+    return ''.join(str(value).upper().replace('％', '%').split())
+
+
+def decision_context(gas, samples, changes, day, decision=None, overrides=None):
+    decision, overrides = decision or {}, overrides or {}
+    if decision.get('eventDate') is not None and not isinstance(decision['eventDate'], str):
+        return None
+    through = max(day, decision.get('eventDate') or day)
+    try:
+        horizon = (date.fromisoformat(through) + timedelta(days=1)).isoformat()
+    except (ValueError, TypeError):
+        return None
+    return dict(version=1,
+                model=[canonical_id(gas['id']), gas['unit'].lower(), gas.get('capacityUnit', gas['unit']).lower(),
+                       gas.get('switchUnit', gas['unit']).lower(), gas.get('capacity'), gas.get('remains'),
+                       gas.get('monitoringMode', 'standard'), gas.get('measurementMode', 'depleting-inventory')],
+                samples=[[s['date'], quantize(s['value']), quantize(s.get('rawValue', s['value']))] for s in samples if s['date'] <= through],
+                changes=[[key, value] for key, value in sorted(changes.items()) if key <= horizon],
+                decisions=[[key.split('|')[1], value.get('action'), value.get('rawReading'), value.get('removedResidual'),
+                            value.get('eventDate'), value.get('quantity')] for key, value in sorted(overrides.items())
+                           if canonical_id(key.split('|')[0]) == canonical_id(gas['id']) and key.split('|')[1] < day])
+
+
+def bind_legacy_overrides(data):
+    overrides = deepcopy(data.get('calculationOverrides', {}))
+    if data.get('algorithmVersion') != 5:
+        return overrides
+    for item in data.get('calculationInputs', []):
+        for sample in item['samples']:
+            decision = overrides.get(f"{item['gas']['id']}|{sample['date']}")
+            if decision and not decision.get('context') and decision.get('rawReading') == sample.get('rawValue', sample['value']):
+                decision['context'] = decision_context(item['gas'], item['samples'], item['changes'], sample['date'], decision, overrides)
+    return overrides
+
+
+def reconcile_series(gas, samples, changes, helpers, overrides=None):
+    """Use only past observations for thresholds; confirmations are explicit events.
+
+    Inventory depletion includes gas removed with a cylinder. Process consumption
+    is only known when the operator supplies that removed residual separately.
+    """
+    overrides = overrides or {}
+    inferred, recorded, tolerance = helpers
+    unit, capacity = gas['unit'], gas.get('capacity')
+    remains = gas.get('remains') if gas.get('switchUnit', unit).lower() == unit.lower() else None
+    pressure_only = gas.get('monitoringMode') == 'pressure-meter'
+    rule = {'mode': 'pressure-meter'} if pressure_only else None
+    mode = gas.get('measurementMode', 'depleting-inventory')
+    tolerance_capacity = capacity if gas.get('capacityUnit', unit).lower() == unit.lower() else None
+    by_date = {s['date']: i for i, s in enumerate(samples)}
+    rows, issues, history, used_records = [], [], [], set()
+    baseline = None
+    baseline_date = None
+    last_valid = None
+    pending_spike = None
+    drift_days = 0
+    last_noise = 0
+
+    def issue(kind, day, message, reading=None, **extra):
+        issues.append(dict(type=kind, severity='warning', no=gas['no'], id=gas['id'],
+                           date=day, unit=unit, message=message, reading=reading, **extra))
+
+    valid_overrides, manual_changes, reserved_records = {}, {}, set()
+    decisions_by_day = {key.split('|')[1]: value for key, value in overrides.items() if canonical_id(key.split('|')[0]) == canonical_id(gas['id'])}
+    for sample in samples:
+        decision = decisions_by_day.get(sample['date'])
+        if not decision:
+            continue
+        raw = sample.get('rawValue', sample['value'])
+        context = decision_context(gas, samples, changes, sample['date'], decision, overrides)
+        if decision.get('rawReading') != raw or context is None or decision.get('context') != context:
+            issue('stale-confirmation', sample['date'], '源读数、单位或计算依据已变化，旧核对未应用，请重新核对。', raw)
+            continue
+        valid_overrides[sample['date']] = decision
+        if decision.get('action') not in ['confirm-change', 'reject-change']:
+            continue
+        if not changes.get(sample['date']):
+            valid_overrides.pop(sample['date'], None)
+            issue('stale-confirmation', sample['date'], '原操作记录已不存在，旧操作核对未应用。', raw)
+        elif decision['action'] == 'reject-change':
+            used_records.add(sample['date'])
+            reserved_records.add(sample['date'])
+        elif (type(decision.get('quantity')) in (int, float) and decision['quantity'] > 0
+              and int(decision['quantity']) == decision['quantity'] and by_date.get(decision.get('eventDate'), 0) > 0):
+            if decision['eventDate'] in manual_changes:
+                valid_overrides.pop(sample['date'], None)
+                issue('stale-confirmation', sample['date'], '同日存在重复的换瓶核对，请先撤销重复记录。', raw)
+                continue
+            event_index, record_index = by_date[decision['eventDate']], by_date[sample['date']]
+
+            def reset_at(i):
+                return 0 < i < len(samples) and inferred(samples[i - 1]['value'], samples[i]['value'], None if pressure_only else tolerance_capacity, remains, rule)
+
+            # Moving an operation must not count the same observed reset twice.
+            if mode == 'depleting-inventory' and not reset_at(event_index) and any(i != event_index and reset_at(i) for i in [record_index - 1, record_index, record_index + 1]):
+                valid_overrides.pop(sample['date'], None)
+                issue('stale-confirmation', sample['date'], '确认的换瓶日期与附近的读数重置不一致，未另计一次换瓶，请核对实际发生日期。', raw)
+                continue
+            manual_changes[decision['eventDate']] = dict(decision, recordDate=sample['date'])
+            reserved_records.add(sample['date'])
+        else:
+            valid_overrides.pop(sample['date'], None)
+            issue('stale-confirmation', sample['date'], '换瓶核对的数量或日期无效，请重新核对。', raw)
+
+    for index, sample in enumerate(samples):
+        day, current = sample['date'], quantize(sample['value'])
+        raw = sample.get('rawValue', sample['value'])
+        override = valid_overrides.get(day, {})
+        action = override.get('action')
+        applied_action = None
+        past = history[-60:]
+        noise = quantize(tolerance(unit, tolerance_capacity, baseline,
+                                   [(s['date'], s['value']) for s in past],
+                                   {s['date'] for s in past if s.get('change')}))
+        last_noise = noise
+        observed = tolerance_capacity if not pressure_only else None
+        positive = [s['value'] for s in history if s['value'] is not None and s['value'] > 0]
+        if not pressure_only and tolerance_capacity and len([v for v in positive if v > capacity * 1.05]) >= 10:
+            ordered = sorted(positive)
+            pos = (len(ordered) - 1) * .95
+            low = int(pos)
+            high = min(low + 1, len(ordered) - 1)
+            p95 = ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+            if p95 <= capacity * 1.25:
+                observed = quantize(p95)
+        previous = last_valid
+        previous_day = samples[index - 1]['date'] if index else day
+        direct_previous = samples[index - 1]['value'] if index else None
+        old_baseline, period_start = baseline, baseline_date or previous_day
+        raw_delta = None if previous is None or current is None else quantize(
+            max(current - previous if mode == 'cumulative-meter' else previous - current, 0))
+        consumption, change, source, calc_mode = None, 0, 'missing-or-invalid-reading', 'normal'
+        quality, rise_status, pending, removed = 'confirmed', 'none', 0, None
+        process, recorded_day, offset, manual_record_date = None, None, None, None
+        manual = manual_changes.get(day)
+        zero_suspect = (mode == 'depleting-inventory' and current == 0 and previous is not None
+                        and previous >= (capacity * .25 if capacity and not pressure_only else max(noise * 10, 1)))
+
+        if current is None:
+            quality = 'missing'
+            if mode == 'liquid-inventory' and changes.get(day):
+                change, recorded_day, offset = changes[day], day, 0
+                calc_mode = 'liquid-fill'
+                used_records.add(day)
+        elif zero_suspect and action != 'accept-reading':
+            quality, source = 'review', 'zero-quarantined'
+            issue('zero-review', day, '高余量后出现零值，未计入耗减或作为换瓶依据。请核对停用、仪表或抄表状态。', raw)
+        elif mode == 'liquid-inventory':
+            change = quantize(changes.get(day, 0))
+            interval_fill = sum(value for fill_day, value in changes.items() if period_start < fill_day <= day)
+            consumption = quantize(previous + interval_fill - current) if previous is not None else None
+            if previous is None:
+                quality = 'missing'
+            if change:
+                recorded_day, offset = day, 0
+                used_records.add(day)
+            source, calc_mode = 'liquid-inventory-balance', 'liquid-fill'
+            if consumption is not None and consumption < 0:
+                consumption, quality = None, 'review'
+                issue('fill-review', day, '库存平衡为负值，需核对充装量及日期。', raw)
+            process = consumption
+            baseline, baseline_date = current, day
+        elif mode == 'cumulative-meter':
+            if previous is not None and current >= previous:
+                consumption = quantize(current - previous)
+                source = 'cumulative-meter-delta'
+            else:
+                source = 'cumulative-meter-reset'
+                quality = 'review'
+                if index:
+                    issue('meter-reset', day, '累计读数回退或基准缺失，需确认清零或回卷。', raw)
+            process = consumption
+            baseline, baseline_date = current, day
+        else:
+            activated = previous == 0 and not positive
+            change_signal = not activated and inferred(previous, current, observed, remains, rule)
+            for candidate in [day, previous_day, samples[index + 1]['date'] if index + 1 < len(samples) else None]:
+                if manual and previous is not None:
+                    break
+                value = changes.get(candidate, 0)
+                if not value or candidate in used_records or candidate in reserved_records or value < 0 or int(value) != value:
+                    continue
+                # An adjacent record corroborates a strong reset, never a recovery
+                # from quarantined zeros. Each source record is consumed once.
+                pending_reset = (pending_spike is not None and recorded(pending_spike, current, observed, remains, rule))
+                if (candidate == day and recorded(previous, current, observed, remains, rule)) or (candidate != day and change_signal) or pending_reset:
+                    change, recorded_day = value, candidate
+                    offset = index - by_date[candidate]
+                    used_records.add(candidate)
+                    break
+            if manual and previous is not None:
+                change, recorded_day, manual_record_date = manual['quantity'], manual['recordDate'], manual['recordDate']
+                offset = index - by_date[recorded_day]
+                used_records.add(recorded_day)
+            elif not change and change_signal:
+                change = 1
+            if change and action == 'baseline-reset':
+                action, override = None, {}
+                issue('stale-confirmation', day, '本日存在换瓶证据，旧校准确认未应用，请重新核对。', raw)
+            deltas = [abs(past[i]['value'] - past[i - 1]['value']) for i in range(1, len(past))
+                      if not past[i].get('change') and past[i]['value'] is not None and past[i - 1]['value'] is not None]
+            typical = median(deltas) if deltas else 0
+            ordered_deltas = sorted(deltas)
+            p90 = ordered_deltas[int((len(ordered_deltas) - 1) * .9)] if ordered_deltas else 0
+            spike_limit = max(noise * 4, typical * 6, p90 * 3, 25 if unit.lower() == 'psi' else .5)
+            spike = (not change and previous is not None and len(past) >= 10
+                     and abs(current - previous) > quantize(spike_limit))
+            if pending_spike is not None and abs(current - pending_spike) <= quantize(spike_limit):
+                pending_spike = None
+                spike = False
+            elif not spike:
+                pending_spike = None
+            if action == 'baseline-reset' and not change:
+                consumption, process = 0, 0
+                baseline, baseline_date = current, day
+                source, drift_days, pending_spike = 'confirmed-baseline-reset', 0, None
+                change, recorded_day, offset = 0, None, None
+                applied_action = 'baseline-reset'
+            elif spike and action != 'accept-reading':
+                quality, source = 'review', 'spike-pending'
+                pending_spike = current
+                issue('reading-spike', day, '读数偏离该仪表近期变化幅度，暂不改变计算基线；后续读数用于区间确认。', raw)
+            elif change and observed:
+                consumption = quantize(max((baseline if baseline is not None else previous) + change * observed - current, 0))
+                source = 'confirmed-cylinder-balance' if recorded_day else 'inferred-cylinder-balance'
+                calc_mode = 'cylinder-change' if recorded_day else 'inferred-cylinder-change'
+                supplied_residual = override.get('removedResidual')
+                if (action == 'residual' and isinstance(supplied_residual, (int, float)) and not isinstance(supplied_residual, bool)
+                        and isfinite(supplied_residual) and 0 <= supplied_residual <= consumption):
+                    removed = quantize(supplied_residual)
+                    process = quantize(consumption - removed)
+                    applied_action = 'residual'
+                if manual:
+                    applied_action = 'confirm-change'
+                    residual = manual.get('removedResidual')
+                    if type(residual) in (int, float) and isfinite(residual) and 0 <= residual <= consumption:
+                        removed, process = quantize(residual), quantize(consumption - residual)
+                    elif residual is not None:
+                        applied_action = None
+                        issue('stale-confirmation', day, '实际退瓶余量不适用于当前库存耗减，请重新核对。', raw)
+                baseline, baseline_date, drift_days = current, day, 0
+            elif change:
+                quality, source = 'review', 'change-capacity-review'
+                issue('unmatched-change-record', day, '换瓶事实已记录，但缺少同单位满瓶量，无法确认本次耗减。', raw)
+                baseline, baseline_date = current, day
+            elif baseline is None or activated:
+                consumption = 0 if activated else None
+                process = consumption
+                quality = 'confirmed' if activated else 'missing'
+                baseline, baseline_date = current, day
+                source, drift_days = 'activation-baseline' if activated else 'initial-baseline-missing', 0
+            else:
+                depletion = quantize(baseline - current)
+                drift_days = drift_days + 1 if depletion < -3 * noise else 0
+                recent_peak = max([s['value'] for s in past[-14:]] + [current])
+                # A long-lived baseline can hide a slow decline after gauge
+                # drift. Request calibration evidence instead of inventing use.
+                slow_drift = (baseline_date is not None and (date.fromisoformat(day) - date.fromisoformat(baseline_date)).days >= 21
+                              and depletion <= noise and quantize(recent_peak - baseline) > noise
+                              and quantize(recent_peak - current) > noise)
+                if drift_days >= 7 or slow_drift:
+                    quality, source = 'review', 'baseline-review'
+                    issue('baseline-review', day, '读数持续偏离历史基线，无法确认真实耗减。请核对仪表校准后确认新的基准。', raw,
+                          baseline=baseline, baselineDate=baseline_date)
+                elif depletion > noise:
+                    consumption, process = depletion, depletion
+                    baseline, baseline_date = current, day
+                    source = 'conservation-baseline-rule'
+                else:
+                    consumption, process = 0, 0
+                    pending = max(depletion, 0)
+                    source = 'depletion-within-tolerance' if depletion > 0 else 'rebound-held-rule' if depletion < -noise else 'within-tolerance-rule'
+                    rise_status = 'depletion-held' if depletion > 0 else 'rebound-held' if depletion < -noise else 'none'
+                    if depletion == 0:
+                        baseline_date = day
+        if action == 'accept-reading' and quality == 'confirmed':
+            applied_action = 'accept-reading'
+        if action == 'reject-change' and quality == 'confirmed':
+            applied_action = 'reject-change'
+        if action == 'residual' and applied_action != 'residual':
+            issue('stale-confirmation', day, '退瓶余量未能应用于当前换瓶耗减，请重新核对。', raw)
+        if quality not in ['missing', 'review'] or source in ['baseline-review', 'cumulative-meter-reset', 'liquid-inventory-balance', 'initial-baseline-missing', 'change-capacity-review']:
+            last_valid = current
+            history.append(dict(date=day, value=current, change=bool(change)))
+        # Baseline drift observations are useful for instrument statistics, while
+        # isolated spikes and zeros must not inflate the learned noise band.
+        if index == 0:
+            continue
+        interval = bool(consumption and (date.fromisoformat(day) - date.fromisoformat(period_start)).days > 1)
+        rows.append(dict(date=day, previousDate=previous_day, no=gas['no'], id=gas['id'], unit=unit,
+                         previousReading=quantize(direct_previous), reading=current, rawReading=raw,
+                         calculationBaseline=old_baseline, rawDeltaConsumption=raw_delta,
+                         consumption=consumption, processConsumption=process, removedResidual=removed,
+                         consumptionBasis='inventory-depletion' if change and mode == 'depleting-inventory' else 'reading-depletion',
+                         periodStart=period_start, periodEnd=day, isInterval=interval, quality=quality,
+                         reboundAdjustment=quantize(max((raw_delta or 0) - (consumption or 0), 0)) if consumption is not None and not change else 0,
+                         pendingRise=quantize(max(current - old_baseline, 0)) if current is not None and old_baseline is not None else 0,
+                         pendingDepletion=pending, noiseTolerance=noise, riseStatus=rise_status,
+                         change=change, changeRecordedDate=recorded_day, changeRecordOffset=offset,
+                         capacity=capacity, remains=remains, calcMode=calc_mode, calculationSource=source,
+                         stability='review' if quality == 'review' else 'interval' if interval else 'stable',
+                         manualChangeRecordDate=manual_record_date,
+                         confirmation=applied_action,
+                         baselineAdjustment=quantize(current - old_baseline) if applied_action == 'baseline-reset' and old_baseline is not None else None))
+    for day, value in changes.items():
+        if by_date.get(day, 0) > 0 and value and day not in used_records:
+            issue('unmatched-change-record', day, '操作记录未与可信读数重置匹配，受影响区间暂不计入确认耗减。请核对换瓶数量和日期。', recordedQuantity=value)
+            for row in rows:
+                if row['date'] == day or row['periodStart'] < day < row['date']:
+                    row.update(consumption=None, processConsumption=None, removedResidual=None,
+                               quality='missing' if row['reading'] is None else 'review',
+                               calculationSource='operation-review', stability='review', confirmation=None,
+                               baselineAdjustment=None, reboundAdjustment=0, isInterval=False,
+                               unresolvedChangeDates=row.get('unresolvedChangeDates', []) + [day])
+    return rows, issues, last_noise

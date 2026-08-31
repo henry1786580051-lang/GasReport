@@ -8,6 +8,9 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONUTF8: '1'
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -28,6 +31,11 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
@@ -36,17 +44,26 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install Python test dependencies
+        run: python -m pip install -r requirements-test.txt
+
+      - name: Frontend and storage regression tests
+        run: npm test
+
+      - name: Algorithm, parser and local service regression tests
+        run: python -m unittest discover -s tests -v
+
       - name: Verify release privacy
-        run: npm run check:release-safety
+        run: npm run check:release-safety -- --index
 
       - name: Build frontend dist
         run: npm run build:tauri:dist
 
       - name: Verify bundled data is empty
-        run: npm run check:release-safety
+        run: npm run check:release-safety -- --index
 
-      - name: Check Rust backend
-        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+      - name: Test Rust backend
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --target x86_64-pc-windows-msvc
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
@@ -58,22 +75,13 @@ jobs:
           releaseBody: |
             ## GasReport ${{ github.ref_name }}
 
-            本次更新重点提升日常消耗统计的准确性、误报抑制能力与导入稳定性。
+            完整变更以本标签中的 [更新日志](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md) 为准。
 
-            ### 主要更新
-
-            - 日常消耗改用守恒基线，读数回升不会抬高基线并造成后续重复计量
-            - 按每个仪表历史波动计算自适应噪声带，小幅下降结转后再完整确认用量
-            - 气瓶、液体库存和累计流量计分别采用匹配的库存平衡模型
-            - 增加读数硬校验、最新完整日期识别和跨表气体编号匹配
-            - 优化提前换瓶、相邻日期换瓶和长期超标称压力设备的识别
-            - 增加缺失读数、配置漂移、异常归零和关联失败的数据健康提示
-            - 应用继续根据原始读数独立计算，不依赖 Excel 中漂移或缺失的缓存公式
-            - Windows 安装包使用空数据入口，不包含本地 Excel 或本机解析结果
+            安装包发布前执行前端、算法、持久化与本地服务回归测试，并检查空数据入口、资源白名单和源码隐私。
 
             ### 安装
 
             Windows 用户下载 Release 资产中的 `.exe` 安装包；macOS 用户下载 `.dmg`。应用首次启动为空数据状态，需要由用户在本机导入 Excel 或选择来源目录。
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: '--target x86_64-pc-windows-msvc'

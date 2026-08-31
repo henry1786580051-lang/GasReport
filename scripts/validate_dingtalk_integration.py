@@ -11,10 +11,6 @@ from dataclasses import dataclass
 from typing import Any
 
 
-DEFAULT_LINK = (
-    "https://qr.dingtalk.com/page/yunpan?"
-    "route=previewDentry&spaceId=21669684571&fileId=206626214928&type=file"
-)
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8768/dingtalk/callback"
 
 
@@ -29,7 +25,8 @@ def parse_link(link: str) -> CheckResult:
     parsed = urllib.parse.urlparse(link)
     query = urllib.parse.parse_qs(parsed.query)
     values = {key: query.get(key, [""])[0] for key in ("route", "spaceId", "fileId", "type")}
-    ok = bool(parsed.netloc.endswith("dingtalk.com") and values["spaceId"] and values["fileId"])
+    host = (parsed.hostname or "").lower()
+    ok = bool(parsed.scheme == "https" and (host == "dingtalk.com" or host.endswith(".dingtalk.com")) and values["spaceId"] and values["fileId"])
     return CheckResult(
         "parse_link",
         ok,
@@ -222,11 +219,14 @@ def build_user_auth_url(redirect_uri: str) -> CheckResult:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate DingTalk Yunpan integration prerequisites.")
-    parser.add_argument("--link", default=DEFAULT_LINK, help="DingTalk Yunpan preview link")
+    parser.add_argument("--link", default=os.environ.get("DINGTALK_DOCUMENT_LINK", ""), help="DingTalk Yunpan preview link (kept outside source control)")
     parser.add_argument("--user-auth-url", action="store_true", help="Generate DingTalk OAuth URL for user token verification")
     parser.add_argument("--auth-url-only", action="store_true", help="Only generate the OAuth URL and skip network checks")
     parser.add_argument("--redirect-uri", default=DEFAULT_REDIRECT_URI, help="OAuth callback URL configured in DingTalk app")
     args = parser.parse_args()
+
+    if not args.auth_url_only and not parse_link(args.link).ok:
+        parser.error("Provide a valid HTTPS DingTalk document link with --link or DINGTALK_DOCUMENT_LINK")
 
     results = []
     if not args.auth_url_only:

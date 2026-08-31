@@ -1,13 +1,19 @@
 (function () {
-  const DATA_ALGORITHM_VERSION = 4;
-  let DATA = window.GAS_REPORT_DATA || createEmptyData();
+  const DATA_ALGORITHM_VERSION = window.GasDataContract.VERSION;
+  let DATA = createEmptyData();
   const ENCYCLOPEDIA = window.GAS_ENCYCLOPEDIA || { room: {}, profiles: [] };
 
   let chartQueue = [];
+  let activeCharts = [];
   let downloadDirectoryHandle = null;
   let folderSnapshotFiles = [];
   let backendSourceDirectory = "";
   let feedbackTimer = null;
+  const dataStore = window.GasDataStore.createClient();
+  let dataRevision = null;
+  let dataGeneration = 0;
+  let dataBusy = false;
+  let initialization = Promise.resolve();
 
   const TARGET_WORKBOOK_PATTERN = /^特气每日用量记录表2026年最新版(?:\s*\(\d+\))?\.(xlsx|xlsm|xls)$/i;
   const MAX_WORKBOOK_SIZE = 50 * 1024 * 1024;
@@ -18,13 +24,6 @@
       warningThreshold: 250,
       capacityUnit: "kg",
       switchUnit: "psi",
-    },
-  };
-  const CONFIRMED_READING_CORRECTIONS = {
-    "200PPMSIH4/H2-GC-01|2026-06-18": {
-      recorded: 5548,
-      corrected: 2248,
-      reason: "已确认的抄表错误",
     },
   };
 
@@ -49,6 +48,9 @@
       inventory: [],
       dataCorrections: [],
       dataIssues: [],
+      sourceIssues: [],
+      calculationInputs: [],
+      calculationOverrides: {},
       overview: {
         latestReadingDate: null,
         latestDailyDate: today,
@@ -182,6 +184,42 @@
     if (latestReadingDate) latestReadingDate.textContent = DATA.overview.latestReadingDate || "--";
   }
 
+  function activateData(next, {latest = false} = {}) {
+    window.GasDataContract.validate(next);
+    // Validate and prepare before replacing any of the live application state.
+    const days = unique(next.daily.map(row => row.date)).sort();
+    const byNo = new Map(next.gases.map(gas => [gas.no, gas]));
+    DATA = next;
+    window.GAS_REPORT_DATA = next;
+    dayOptions = days; gasByNo = byNo;
+    dataGeneration += 1;
+    if (latest) {
+      state.view = "overview"; state.grain = "day"; state.usageGasType = "all";
+      state.date = next.overview.latestDailyDate;
+      state.month = next.months.at(-1); state.year = next.years.at(-1);
+      clearSearchFilter();
+      state.unit = next.units.includes("psi") ? "psi" : next.units[0];
+    }
+    updateDerivedState();
+  }
+
+  function setDataControlsBusy(busy) {
+    for (const control of [importButton, folderButton, refreshButton]) control.disabled = busy;
+  }
+
+  async function beginDataOperation() {
+    await initialization;
+    if (dataBusy) { showFeedback("数据正在处理，请稍候", "warning"); return false; }
+    dataBusy = true; dataGeneration += 1;
+    setDataControlsBusy(true);
+    return true;
+  }
+
+  function endDataOperation() {
+    dataBusy = false;
+    setDataControlsBusy(false);
+  }
+
   function localDateIso(date = new Date()) {
     const year = date.getFullYear();
     const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -233,18 +271,25 @@
     return Math.round(Number(value) * factor) / factor;
   }
 
-  function correctedReading(id, day, value, corrections) {
-    const correction = CONFIRMED_READING_CORRECTIONS[`${String(id || "").toUpperCase()}|${day}`];
-    if (!correction || value !== correction.recorded) return value;
-    corrections.set(`${id}|${day}`, {
-      id,
-      date: day,
-      unit: "psi",
-      recorded: correction.recorded,
-      corrected: correction.corrected,
-      reason: correction.reason,
-    });
+  function correctedReading(id, day, unit, value, corrections, issues, no) {
+    const correction = corrections.get(`${normalizedId(id)}|${day}`);
+    if (!correction) return value;
+    if (unit !== normalizeUnit(correction.unit) || ![correction.recorded, correction.corrected].includes(value)) {
+      issues.push({type: "reading-correction-stale", severity: "warning", no, id, date: day, unit,
+        message: "源表读数或单位已变化，原本地修正未应用，请重新核对。"});
+      return value;
+    }
+    correction.applied = value === correction.recorded;
     return correction.corrected;
+  }
+
+  function normalizeUnit(value) {
+    const unit = text(value).replace(/³/g, "3");
+    return ({kg: "kg", psi: "psi", t: "t", m3: "m3", nm3: "Nm3"})[unit.toLowerCase()] || unit;
+  }
+
+  function normalizedChangeId(value) {
+    return normalizedId(text(value).replace(/\s*(液氮充装量|充装量|换瓶数量|换瓶量)\s*$/, ""));
   }
 
   function normalizedId(value) {
@@ -366,7 +411,8 @@
     if (baseline === null) {
       return { consumption: 0, baseline: current, source: "baseline-initialized", status: "none", pending: 0 };
     }
-    const depletion = baseline - current;
+    const depletion = window.GasConsumptionEngine.quantize(baseline - current);
+    tolerance = window.GasConsumptionEngine.quantize(tolerance);
     if (depletion > tolerance) {
       return { consumption: depletion, baseline: current, source: "conservation-baseline-rule", status: "none", pending: 0 };
     }
@@ -392,7 +438,9 @@
     return Math.round((start.getTime() - end.getTime()) / 86400000);
   }
 
-  function readingStatus(latest, capacity, remains, monitoringRule = null) {
+  function readingStatus(latest, capacity, remains, monitoringRule = null, dimensions = null) {
+    const unknown = {status: "none", distance: null, usablePercent: null, threshold: null};
+    if (dimensions && normalizeUnit(dimensions.unit) !== normalizeUnit(dimensions.switchUnit)) return unknown;
     if (monitoringRule?.mode === "pressure-meter") {
       if (latest === null || latest <= 0) return { status: "none", distance: null, usablePercent: null, threshold: null };
       const threshold = monitoringRule.switchThreshold;
@@ -405,7 +453,8 @@
         threshold: rounded(threshold),
       };
     }
-    if (latest === null || capacity === null || remains === null || latest <= 0) {
+    if ((dimensions && normalizeUnit(dimensions.unit) !== normalizeUnit(dimensions.capacityUnit)) ||
+        latest === null || capacity === null || remains === null || latest <= 0 || capacity <= remains) {
       return { status: "none", distance: null, usablePercent: null, threshold: null };
     }
     const span = Math.max(capacity - remains, 1);
@@ -447,11 +496,12 @@
     return XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null });
   }
 
-  function buildDataFromWorkbook(workbook, sourceWorkbook) {
+  function buildDataFromWorkbook(workbook, sourceWorkbook, calculationOverrides = {}, readingCorrections = []) {
     const readingRows = sheetRows(workbook, "Reading Taken");
     const changeRows = sheetRows(workbook, "Gas  Change");
     const fabRows = sheetRows(workbook, "S.G-FAB");
     const inventoryRows = sheetRows(workbook, "Cylinder Inventory");
+    const dataIssues = [];
 
     const readingDataRows = readingRows.slice(2).filter((row) => numeric(row?.[0]) !== null && text(row?.[2]));
     const readingDateCandidates = [];
@@ -489,7 +539,10 @@
     (changeRows[1] || []).forEach((value, index) => {
       if (index >= 2) {
         const iso = excelDateToIso(value);
-        if (iso) changeDateCols.set(iso, index);
+        if (iso) {
+          if (changeDateCols.has(iso)) throw new Error(`Gas Change 存在重复日期：${iso}`);
+          changeDateCols.set(iso, index);
+        }
       }
     });
 
@@ -504,44 +557,54 @@
       if (no === null || !id) continue;
       const item = {
         no,
-        unit: text(row[1]),
+        unit: normalizeUnit(row[1]),
         gasCabinet: id,
         capacity: numeric(row[3]),
         remains: numeric(row[8]),
       };
+      if (fabById.has(normalizedId(id))) throw new Error(`S.G-FAB 存在重复气柜标识：${id}`);
       fabByNo.set(no, item);
       fabById.set(normalizedId(id), item);
     }
 
-    const changeByNo = new Map();
+    const changeById = new Map(), changeByNo = new Map();
     for (let r = 2; r < changeRows.length; r += 1) {
       const row = changeRows[r] || [];
-      const no = numeric(row[0]);
+      const no = numeric(row[0]), id = text(row[1]);
       if (no === null) continue;
       const map = new Map();
       for (const [day, col] of changeDateCols.entries()) {
         const value = numeric(row[col]);
         if (value) map.set(day, value);
       }
-      changeByNo.set(no, map);
+      if (!id) {
+        if (map.size) throw new Error(`Gas Change 编号 ${no} 有操作记录但缺少气柜标识`);
+        continue;
+      }
+      if (changeById.has(normalizedChangeId(id))) throw new Error(`Gas Change 存在重复气柜标识：${id}`);
+      const item = {no, id, changes: map};
+      changeById.set(normalizedChangeId(id), item);
+      changeByNo.set(no, item);
     }
 
     const latestReadingDate = readingDates.at(-1)?.date || null;
+    const calculationInputs = [];
     const gases = [];
     const daily = [];
-    const corrections = new Map();
-    const dataIssues = [];
-    const seenGasNumbers = new Set();
+    const corrections = new Map(readingCorrections.map(item => [`${normalizedId(item.id)}|${item.date}`, {...item, applied: false}]));
+    const seenGasNumbers = new Set(), seenGasIds = new Set();
 
     for (let r = 2; r < readingRows.length; r += 1) {
       const row = readingRows[r] || [];
       const no = numeric(row[0]);
-      const unit = text(row[1]);
+      const unit = normalizeUnit(row[1]);
       const id = text(row[2]);
       if (no === null || !id) continue;
       if (!unit) throw new Error(`${id} 缺少 Reading Taken 计量单位`);
-      if (seenGasNumbers.has(no)) throw new Error(`Reading Taken 存在重复编号：${no}`);
+      if (!Number.isSafeInteger(no) || no < 0 || seenGasNumbers.has(no)) throw new Error(`Reading Taken 编号无效或重复：${no}`);
+      if (seenGasIds.has(normalizedId(id))) throw new Error(`Reading Taken 存在重复气柜标识：${id}`);
       seenGasNumbers.add(no);
+      seenGasIds.add(normalizedId(id));
 
       const fabForNo = fabByNo.get(no);
       const fabForId = fabById.get(normalizedId(id));
@@ -570,15 +633,21 @@
       }
       const capacity = fab.capacity ?? null;
       const remains = fab.remains ?? null;
-      const monitoringRule = GAS_MONITORING_RULES[id] || null;
+      const monitoringRule = GAS_MONITORING_RULES[normalizedId(id)] || null;
       const switchValue = monitoringRule?.switchThreshold ?? remains;
       const mode = measurementMode(unit, id);
       const capacityUnit = monitoringRule?.capacityUnit || fab.unit || unit;
+      const switchUnit = monitoringRule?.switchUnit || fab.unit || unit;
+      if ((!monitoringRule && normalizeUnit(capacityUnit) !== unit) || normalizeUnit(switchUnit) !== unit) {
+        dataIssues.push({type: "unit-mismatch", severity: "warning", no, id, date: null, unit,
+          message: "读数与容量或切换值的单位不一致，未计算跨单位余量或推断换瓶。"});
+      }
       const rawReadings = new Map();
       const readings = new Map();
       for (const item of readingDates) {
-        const rawValue = correctedReading(id, item.date, numeric(row[item.col]), corrections);
-        rawReadings.set(item.date, rawValue);
+        const original = numeric(row[item.col]);
+        const rawValue = correctedReading(id, item.date, unit, original, corrections, dataIssues, no);
+        rawReadings.set(item.date, original);
         const issue = hardReadingIssue(rawValue, unit, capacity, capacityUnit, monitoringRule);
         if (issue) {
           readings.set(item.date, null);
@@ -597,8 +666,8 @@
         }
       }
       const validPositive = Array.from(readings.values()).filter((value) => typeof value === "number" && value > 0);
-      let observedFull = capacity;
-      if (mode === "depleting-inventory" && !monitoringRule && capacity !== null && capacity > 0) {
+      let observedFull = normalizeUnit(capacityUnit) === unit ? capacity : null;
+      if (mode === "depleting-inventory" && !monitoringRule && normalizeUnit(capacityUnit) === unit && capacity !== null && capacity > 0) {
         const highValues = validPositive.filter((value) => value > capacity * 1.05);
         const observedP95 = percentile(validPositive, 0.95);
         if (highValues.length >= 10 && observedP95 !== null && observedP95 <= capacity * 1.25) {
@@ -627,7 +696,7 @@
           message: "最新日期缺少抄表读数，当日总量为不完整数据。",
         });
       }
-      const status = readingStatus(latest, capacity, remains, monitoringRule);
+      const status = readingStatus(latest, capacity, remains, monitoringRule, {unit, capacityUnit, switchUnit});
 
       gases.push({
         no,
@@ -636,7 +705,7 @@
         capacity: rounded(capacity),
         capacityUnit,
         remains: rounded(switchValue),
-        switchUnit: monitoringRule?.switchUnit || unit,
+        switchUnit,
         monitoringMode: monitoringRule?.mode || "standard",
         measurementMode: mode,
         observedFullLevel: rounded(observedFull),
@@ -645,229 +714,36 @@
         latestStatus: status,
       });
 
-      const isLiquidInventory = mode === "liquid-inventory";
-      const isCumulativeMeter = mode === "cumulative-meter";
-      let acceptedBaseline = readingDates.length ? readings.get(readingDates[0].date) ?? null : null;
-      const dayIndex = new Map(readingDates.map((item, index) => [item.date, index]));
-      const rawChanges = changeByNo.get(no) || new Map();
-      const adjustedChanges = new Map();
-      if (isLiquidInventory) {
-        for (const [day, value] of rawChanges.entries()) {
-          if (dayIndex.has(day)) adjustedChanges.set(day, { value, sourceDate: day, offset: 0 });
-        }
-      } else if (!isCumulativeMeter) {
-        const pendingChangeRecords = [];
-        for (const [recordedDay, value] of rawChanges.entries()) {
-          const index = dayIndex.get(recordedDay);
-          if (index !== undefined && index > 0) {
-            const previousDay = readingDates[index - 1].date;
-            if (recordedCylinderChange(readings.get(previousDay) ?? null, readings.get(recordedDay) ?? null, observedFull, remains, monitoringRule)) {
-              adjustedChanges.set(recordedDay, {value, sourceDate: recordedDay, offset: 0});
-              continue;
-            }
-          }
-          pendingChangeRecords.push({recordedDay, value, index});
-        }
-        for (const {recordedDay, value, index} of pendingChangeRecords) {
-          let targetDay = null;
-          if (index !== undefined) {
-            for (const candidateIndex of [index - 1, index + 1]) {
-              if (candidateIndex <= 0 || candidateIndex >= readingDates.length) continue;
-              const candidateDay = readingDates[candidateIndex].date;
-              const candidatePrevious = readingDates[candidateIndex - 1].date;
-              if (inferredCylinderChange(readings.get(candidatePrevious) ?? null, readings.get(candidateDay) ?? null, observedFull, remains, monitoringRule)) {
-                targetDay = candidateDay;
-                break;
-              }
-            }
-          }
-          if (!targetDay) {
-            dataIssues.push({
-              type: "unmatched-change-record",
-              severity: "warning",
-              no,
-              id,
-              date: recordedDay,
-              unit,
-              message: "操作记录与当日及相邻日期的读数变化不一致，未计入用量。",
-            });
-            continue;
-          }
-          if (adjustedChanges.has(targetDay)) {
-            dataIssues.push({
-              type: "duplicate-change-record",
-              severity: "warning",
-              no,
-              id,
-              date: recordedDay,
-              unit,
-              message: "相邻日期已有同一次换瓶记录，本条未重复计数。",
-            });
-            continue;
-          }
-          adjustedChanges.set(targetDay, { value, sourceDate: recordedDay, offset: index === undefined ? 0 : dayIndex.get(targetDay) - index });
+      const samples = readingDates.map(item => ({date: item.date, value: readings.get(item.date) ?? null, rawValue: rawReadings.get(item.date) ?? null}));
+      const operation = changeById.get(normalizedId(id)), operationByNo = changeByNo.get(no);
+      if ((operation && operation.no !== no) || (operationByNo && normalizedChangeId(operationByNo.id) !== normalizedId(id))) {
+        dataIssues.push({type: "schema-mismatch", severity: "warning", no, id, date: null, unit,
+          message: "Gas Change 编号与气柜标识不一致，操作仅按气柜标识关联，未使用其他气体的记录。"});
+      }
+      const rawChanges = Object.fromEntries(operation?.changes || []);
+      for (const [changeDay, quantity] of Object.entries(rawChanges)) {
+        if (quantity < 0 || (mode !== "liquid-inventory" && !Number.isSafeInteger(quantity))) {
+          throw new Error(`Gas Change ${id} ${changeDay} 数量无效：充装量不能为负数，换瓶数量须为非负整数`);
         }
       }
-      const toleranceCapacity = String(unit || "").toLowerCase() === String(capacityUnit || "").toLowerCase() ? capacity : null;
-      const noiseTolerance = adaptiveReadingTolerance(
-        unit,
-        toleranceCapacity,
-        acceptedBaseline,
-        readingDates.map((item) => ({ date: item.date, value: readings.get(item.date) ?? null })),
-        new Set(adjustedChanges.keys()),
+      calculationInputs.push({gas: {...gases.at(-1)}, samples, changes: rawChanges});
+      const ledger = window.GasConsumptionEngine.reconcileSeries(
+        gases.at(-1), samples, rawChanges,
+        [inferredCylinderChange, recordedCylinderChange, adaptiveReadingTolerance], calculationOverrides,
       );
-      gases[gases.length - 1].noiseTolerance = rounded(noiseTolerance);
-      for (let i = 1; i < readingDates.length; i += 1) {
-        const current = readingDates[i];
-        const previous = readingDates[i - 1];
-        const directPreviousValue = readings.get(previous.date) ?? null;
-        const previousValue = directPreviousValue ?? acceptedBaseline;
-        const currentValue = readings.get(current.date) ?? null;
-        const changeRecord = adjustedChanges.get(current.date) || {};
-        const recordedChange = Number(changeRecord.value || 0);
-        const readingIndicatesChange =
-          !isLiquidInventory && !isCumulativeMeter &&
-          inferredCylinderChange(previousValue, currentValue, observedFull, remains, monitoringRule);
-        const acceptedRecordedChange = !isLiquidInventory ? recordedChange : 0;
-        const inferredChange = !isLiquidInventory && !isCumulativeMeter && !recordedChange && readingIndicatesChange;
-        const changeValue = isLiquidInventory ? recordedChange : acceptedRecordedChange || (inferredChange ? 1 : 0);
-        if (
-          mode === "depleting-inventory" && !changeValue && currentValue === 0 && previousValue !== null &&
-          capacity !== null && previousValue >= capacity * 0.25
-        ) {
-          dataIssues.push({
-            type: "sudden-zero",
-            severity: "warning",
-            no,
-            id,
-            date: current.date,
-            unit,
-            reading: 0,
-            message: "读数从较高余量直接降为 0，用量暂保留但建议核对停用、空瓶或抄表状态。",
-          });
-        }
-        let calculationBaseline = acceptedBaseline ?? previousValue;
-        const rawDeltaConsumption = previousValue === null || currentValue === null
-          ? null
-          : isCumulativeMeter
-            ? Math.max(currentValue - previousValue, 0)
-            : Math.max(previousValue - currentValue, 0);
-        let consumption = null;
-        let calcMode = "normal";
-        let calculationSource = inferredChange ? "inferred-cylinder-balance" : "reading-delta-rule";
-        let pendingRise = 0;
-        let pendingDepletion = 0;
-        let riseStatus = "none";
-
-        if (currentValue === null) {
-          consumption = null;
-          calculationSource = "missing-or-invalid-reading";
-        } else if (isCumulativeMeter) {
-          if (previousValue === null) {
-            consumption = null;
-            calculationSource = "missing-meter-baseline";
-          } else if (currentValue >= previousValue) {
-            consumption = currentValue - previousValue;
-            acceptedBaseline = currentValue;
-            calculationSource = "cumulative-meter-delta";
-          } else {
-            consumption = null;
-            acceptedBaseline = currentValue;
-            calculationSource = "cumulative-meter-reset";
-            dataIssues.push({
-              type: "meter-reset",
-              severity: "warning",
-              no,
-              id,
-              date: current.date,
-              unit,
-              message: "累计流量计读数回退，需确认清零或回卷值后再计算。",
-            });
-          }
-        } else if (isLiquidInventory) {
-          consumption = reconciledDailyConsumption(
-            previousValue,
-            currentValue,
-            calculationBaseline,
-            changeValue,
-            capacity,
-            true,
-            monitoringRule,
-          );
-          calcMode = "liquid-fill";
-          calculationSource = "liquid-inventory-balance";
-        } else if (changeValue && capacity !== null) {
-          // Settle any sub-tolerance depletion carried from preceding days
-          // before resetting the baseline to the replacement cylinder.
-          calculationBaseline = acceptedBaseline ?? previousValue;
-          consumption = reconciledDailyConsumption(
-            previousValue,
-            currentValue,
-            calculationBaseline,
-            changeValue,
-            observedFull,
-            false,
-            monitoringRule,
-          );
-          calcMode = monitoringRule?.mode === "pressure-meter"
-            ? "pressure-meter-change"
-            : inferredChange
-              ? "inferred-cylinder-change"
-              : "cylinder-change";
-          if (!inferredChange) calculationSource = "confirmed-cylinder-balance";
-          acceptedBaseline = currentValue;
-        } else if (previousValue === null) {
-          consumption = null;
-        } else if (calculationBaseline === null || (calculationBaseline <= 0 && currentValue > 0)) {
-          consumption = 0;
-          acceptedBaseline = currentValue;
-          calculationSource = "activation-baseline";
-        } else {
-          const step = inventoryDepletionStep(calculationBaseline, currentValue, noiseTolerance);
-          consumption = step.consumption;
-          acceptedBaseline = step.baseline;
-          calculationSource = step.source;
-          riseStatus = step.status;
-          pendingDepletion = step.pending;
-          pendingRise = Math.max(currentValue - calculationBaseline, 0);
-          if (directPreviousValue === null && consumption) calculationSource = "gap-reconciled-rule";
-        }
-
-        const reboundAdjustment = !isLiquidInventory && !changeValue && rawDeltaConsumption !== null && consumption !== null
-          ? Math.max(rawDeltaConsumption - consumption, 0)
-          : 0;
-
-        daily.push({
-          date: current.date,
-          previousDate: previous.date,
-          no,
-          id,
-          unit,
-          previousReading: rounded(previousValue),
-          reading: rounded(currentValue),
-          rawReading: rounded(rawReadings.get(current.date)),
-          calculationBaseline: rounded(calculationBaseline),
-          rawDeltaConsumption: rounded(rawDeltaConsumption),
-          consumption: rounded(consumption),
-          reboundAdjustment: rounded(reboundAdjustment),
-          pendingRise: rounded(pendingRise),
-          pendingDepletion: rounded(pendingDepletion),
-          noiseTolerance: rounded(noiseTolerance),
-          riseStatus,
-          change: rounded(changeValue),
-          changeRecordedDate: changeRecord.sourceDate || null,
-          changeRecordOffset: changeRecord.offset ?? null,
-          capacity: rounded(capacity),
-          remains: rounded(remains),
-          calcMode,
-          calculationSource,
-          stability: current.date === latestReadingDate ? "provisional" : "stable",
-        });
-      }
+      gases.at(-1).noiseTolerance = ledger.noiseTolerance;
+      daily.push(...ledger.rows);
+      dataIssues.push(...ledger.issues);
     }
     if (!gases.length || !daily.length) {
       throw new Error("Reading Taken 未生成有效的气体或日用量数据");
     }
+    for (const item of changeById.values()) {
+      if (item.changes.size && !seenGasIds.has(normalizedChangeId(item.id))) dataIssues.push({type: "schema-mismatch", severity: "warning", no: 0, id: item.id, date: null, unit: "",
+        message: "Gas Change 中的操作未找到对应气柜，未套用到同编号的其他气体。"});
+    }
+    const sourceIssues = inspectFormulaQuality(workbook, readingDates.map(item => item.date), gases);
+    dataIssues.push(...sourceIssues);
 
     const reportDate = localDateIso();
     const inventory = [];
@@ -904,7 +780,7 @@
     const latestTotalsByUnit = Object.fromEntries(
       units.map((unit) => [
         unit,
-        rounded(latestRows.filter((row) => row.unit === unit).reduce((sum, row) => sum + recordConsumption(row), 0)),
+        confirmedTotal(latestRows.filter((row) => row.unit === unit)),
       ]),
     );
     const switchWatch = gases.filter((gas) => ["critical", "warning"].includes(gas.latestStatus.status));
@@ -912,7 +788,7 @@
       (row) => row.expiry && ["expired", "critical", "warning"].includes(row.status) && (row.total || 0) > 0,
     );
 
-    return {
+    const result = {
       algorithmVersion: DATA_ALGORITHM_VERSION,
       sourceWorkbook,
       generatedAt: new Date().toISOString(),
@@ -931,6 +807,9 @@
       inventory,
       dataCorrections: Array.from(corrections.values()),
       dataIssues,
+      calculationInputs,
+      calculationOverrides,
+      sourceIssues: dataIssues.filter(item => !["zero-review", "reading-spike", "baseline-review", "fill-review", "meter-reset", "stale-confirmation", "unmatched-change-record"].includes(item.type)),
       overview: {
         latestReadingDate,
         latestDailyDate: latestReadingDate,
@@ -960,11 +839,50 @@
         unmatchedChangeRecords: dataIssues.filter((item) => ["unmatched-change-record", "duplicate-change-record"].includes(item.type)).length,
       },
     };
+    window.GasDataContract.validate(result);
+    return result;
   }
 
   window.GasReportParser = {
     buildDataFromWorkbook,
   };
+
+  function inspectFormulaQuality(workbook, dates, gases) {
+    const sheet = workbook.Sheets["Daily Consumtion"];
+    const values = sheet ? sheetRows(workbook, "Daily Consumtion") : [];
+    const columns = new Map((values[1] || []).map((value, col) => [excelDateToIso(value), col]));
+    const rows = new Map(values.map((row, index) => [numeric(row[0]), index]));
+    const issues = [];
+    for (let index = 1; index < dates.length; index += 1) {
+      const day = dates[index], previous = dates[index - 1];
+      let missing = 0, invalid = 0;
+      const examples = [];
+      for (const gas of gases) {
+        const row = rows.get(gas.no), col = columns.get(day);
+        const address = row !== undefined && col !== undefined ? XLSX.utils.encode_cell({r: row, c: col}) : null;
+        const formula = address ? sheet?.[address]?.f : null;
+        if (!formula) { missing += 1; continue; }
+        const refs = [...formula.matchAll(/'(Reading Taken|Gas  Change|S.G-FAB)'!\$?([A-Z]+)\$?(\d+)/g)];
+        let bad = !refs.length;
+        for (const [, name, letters, number] of refs) {
+          const target = workbook.Sheets[name];
+          const cell = (column) => target?.[`${column}${number}`]?.v;
+          if (name === "Reading Taken") bad ||= numeric(cell("A")) !== gas.no || normalizedId(cell("C")) !== normalizedId(gas.id) || ![previous, day].includes(excelDateToIso(target?.[`${letters}2`]?.v));
+          else if (name === "Gas  Change") bad ||= numeric(cell("A")) !== gas.no || normalizedChangeId(cell("B")) !== normalizedId(gas.id) || excelDateToIso(target?.[`${letters}2`]?.v) !== day;
+          else bad ||= !["D", "I"].includes(letters) || normalizedId(cell("C")) !== normalizedId(gas.id);
+        }
+        if (bad) { invalid += 1; if (examples.length < 3) examples.push(address); }
+      }
+      for (const [type, count] of [["formula-missing", missing], ["formula-mismatch", invalid]]) {
+        if (!count) continue;
+        const detail = type === "formula-missing" ? "缺少公式" : "公式引用日期、气体或容量位置不匹配";
+        issues.push({type, severity: "warning", no: 0, id: "Excel 公式", date: day, unit: "",
+          message: `Daily Consumtion 有 ${count} 项${detail}，应用已使用原始读数独立复算。`, count,
+          cells: type === "formula-mismatch" ? examples : []});
+      }
+    }
+    return issues;
+  }
 
   function escapeHtml(value) {
     return String(value ?? "")
@@ -1059,14 +977,14 @@
       return "--";
     }
     const number = Number(value);
-    const resolvedDigits = Math.abs(number) >= 100 ? 0 : digits;
+    const resolvedDigits = digits;
     return new Intl.NumberFormat("zh-CN", {
       maximumFractionDigits: resolvedDigits,
       minimumFractionDigits: 0,
     }).format(number);
   }
 
-  function formatValue(value, unit, digits = 1) {
+  function formatValue(value, unit, digits = 3) {
     return `${formatNumber(value, unit === "t" ? 2 : digits)} ${escapeHtml(unit || "")}`.trim();
   }
 
@@ -1107,15 +1025,20 @@
       if (!element) return;
       const tone = unitClass(unit);
       const lineColor = tone === "kg" ? "#15925a" : tone === "t" ? "#b96b00" : "#2563eb";
-      const values = series.map((item) => item.value || 0);
-      const average = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+      const values = series.map((item) => item.value);
+      const confirmedValues = values.filter(value => value !== null);
+      const average = confirmedValues.length ? confirmedValues.reduce((sum, value) => sum + value, 0) / confirmedValues.length : 0;
       const chart = echarts.init(element, null, { renderer: "canvas" });
       chart.setOption({
         animationDuration: 260,
         grid: { left: 46, right: 38, top: 28, bottom: 32 },
         tooltip: {
           trigger: "axis",
-          valueFormatter: (value) => formatValue(value, unit),
+          confine: true,
+          formatter: (params) => {
+            const item = series[params[0]?.dataIndex];
+            return item ? `${escapeHtml(item.label)}<br>${escapeHtml(item.detail || formatValue(item.value, unit))}` : "";
+          },
         },
         xAxis: {
           type: "category",
@@ -1133,7 +1056,7 @@
         series: [
           {
             type: "line",
-            smooth: true,
+            smooth: false,
             symbol: "circle",
             symbolSize: 6,
             data: values,
@@ -1155,7 +1078,7 @@
           },
         ],
       });
-      window.addEventListener("resize", () => chart.resize(), { passive: true });
+      activeCharts.push(chart);
     });
   }
 
@@ -1170,6 +1093,198 @@
 
   function matchGas(gas) {
     return matchText(gas.id) || matchText(gas.unit) || matchText(gas.no);
+  }
+
+  function consumptionDescription(row) {
+    if (row.consumption === null) return row.quality === "missing" ? "读数缺失，耗减未确认" : "待核对，未计入确认耗减";
+    const period = row.isInterval ? `${row.periodStart} 23:00 至 ${row.periodEnd} 23:00 跨日确认` : "确认耗减";
+    const pending = row.pendingDepletion > 0 ? ` / 待结转 ${formatValue(row.pendingDepletion, row.unit)}` : "";
+    const residual = row.consumptionBasis === "inventory-depletion"
+      ? row.removedResidual === null ? " / 未扣退瓶余量" : ` / 退瓶余量 ${formatValue(row.removedResidual, row.unit)} / 扣除后 ${formatValue(row.processConsumption, row.unit)}`
+      : "";
+    return `${period} ${formatValue(row.consumption, row.unit)}${pending}${residual}`;
+  }
+
+  function ledgerSummary(rows) {
+    const review = rows.filter(row => row.consumption === null).length;
+    const interval = rows.filter(row => row.isInterval).length;
+    const residual = rows.some(row => row.consumptionBasis === "inventory-depletion" && row.removedResidual === null);
+    return ["按确认日归集", review ? `${review} 项未确认` : "", interval ? `${interval} 项跨日` : "", residual ? "含未扣退瓶余量" : ""].filter(Boolean).join(" / ");
+  }
+
+  function confirmedTotal(rows) {
+    return rows.some(row => typeof row.consumption === "number")
+      ? rounded(rows.reduce((sum, row) => sum + recordConsumption(row), 0)) : null;
+  }
+
+  function trendPoint(rows, label) {
+    const value = confirmedTotal(rows);
+    return {label, value, detail: `${value === null ? "耗减未确认" : `确认耗减 ${formatValue(value, state.unit)}`} / ${ledgerSummary(rows)}`};
+  }
+
+  function reviewButton(key) {
+    const [no, day] = key.split("|");
+    if (gasByNo.get(Number(no))?.measurementMode !== "depleting-inventory") return "";
+    return `<button type="button" class="icon-button ledger-review" data-review-record="${escapeHtml(key)}" title="核对读数或退瓶余量" aria-label="核对读数或退瓶余量"><span data-icon="settings"></span></button>`;
+  }
+
+  function recalculateLedger(data, overrides) {
+    if (!Array.isArray(data.calculationInputs)) throw new Error("此数据不含核对依据，请重新导入 Excel");
+    const next = structuredClone(data);
+    next.algorithmVersion = DATA_ALGORITHM_VERSION;
+    next.daily = [];
+    next.dataIssues = [...(next.sourceIssues || [])];
+    next.calculationOverrides = overrides;
+    for (const input of next.calculationInputs) {
+      const gas = next.gases.find(item => item.no === input.gas.no);
+      const rule = GAS_MONITORING_RULES[normalizedId(input.gas.id)] || null;
+      if (rule) {
+        Object.assign(input.gas, {monitoringMode: rule.mode, remains: rule.switchThreshold, capacityUnit: rule.capacityUnit, switchUnit: rule.switchUnit});
+        if (gas) Object.assign(gas, input.gas);
+      }
+      if (data.algorithmVersion === 5) {
+        for (const sample of input.samples) {
+          const correction = (next.dataCorrections || []).find(item => normalizedId(item.id) === normalizedId(input.gas.id) && item.date === sample.date && item.unit === input.gas.unit);
+          if (correction && sample.value === correction.corrected && sample.rawValue === correction.corrected) sample.rawValue = correction.recorded;
+        }
+      }
+      const ledger = window.GasConsumptionEngine.reconcileSeries(input.gas, input.samples, input.changes,
+        [inferredCylinderChange, recordedCylinderChange, adaptiveReadingTolerance], overrides);
+      next.daily.push(...ledger.rows);
+      next.dataIssues.push(...ledger.issues);
+      if (gas) {
+        gas.noiseTolerance = ledger.noiseTolerance;
+        gas.latestStatus = readingStatus(gas.latestReading, gas.capacity, gas.remains, rule, gas);
+      }
+    }
+    const latest = next.daily.filter(row => row.date === next.readingDateRange.end);
+    next.overview.latestTotalsByUnit = Object.fromEntries(next.units.map(unit => [unit, confirmedTotal(latest.filter(row => row.unit === unit))]));
+    Object.assign(next.dataQuality, {
+      negativeConsumptionRows: next.daily.filter(row => typeof row.consumption === "number" && row.consumption < 0).length,
+      missingConsumptionRows: next.daily.filter(row => row.consumption === null).length,
+      reboundAdjustedRows: next.daily.filter(row => row.reboundAdjustment > 0).length,
+      significantReboundRows: next.daily.filter(row => row.reboundAdjustment >= row.noiseTolerance && row.reboundAdjustment > 0).length,
+      fluctuationHeldRows: next.daily.filter(row => ["rebound-held", "depletion-held"].includes(row.riseStatus)).length,
+      unmatchedChangeRecords: next.dataIssues.filter(item => item.type === "unmatched-change-record").length,
+      missingStatusRows: next.gases.filter(gas => gas.latestStatus.status === "none").length,
+    });
+    next.overview.switchWatchCount = next.gases.filter(gas => ["critical", "warning"].includes(gas.latestStatus.status)).length;
+    return next;
+  }
+
+  function openLedgerReview(key) {
+    if (dataBusy) { showFeedback("数据正在处理，请稍候", "warning"); return; }
+    const [no, day] = key.split("|");
+    const row = DATA.daily.find(item => item.no === Number(no) && item.date === day);
+    if (!row) return;
+    const recordDay = row.manualChangeRecordDate || row.unresolvedChangeDates?.[0] || day;
+    const input = DATA.calculationInputs.find(item => item.gas.no === row.no);
+    const oldDecision = DATA.calculationOverrides?.[overrideKeyFor(row.id, recordDay)];
+    const operationReview = Boolean(input?.changes[recordDay] && (row.unresolvedChangeDates?.length || row.manualChangeRecordDate || ["confirm-change", "reject-change"].includes(oldDecision?.action)));
+    if (row.reading === null && !operationReview) return;
+    const dialog = document.getElementById("ledgerDialog");
+    dialog.dataset.key = `${no}|${recordDay}`;
+    dialog.dataset.generation = String(dataGeneration);
+    document.getElementById("ledgerSubject").textContent = `${gasLabel(row.id)} · ${day} 23:00`;
+    document.getElementById("ledgerFacts").textContent = `原始读数 ${formatValue(row.rawReading, row.unit, 6)} / 计算基准 ${formatValue(row.calculationBaseline, row.unit, 6)} / ${consumptionDescription(row)}${row.baselineAdjustment !== null ? ` / 基准调整 ${formatValue(row.baselineAdjustment, row.unit, 6)}（不计作消耗）` : ""}`;
+    const options = operationReview
+      ? [{value: "confirm-change", label: "确认换瓶事实、数量与日期"}, {value: "reject-change", label: "操作记录有误，不计入换瓶"}]
+      : row.change && row.consumptionBasis === "inventory-depletion"
+      ? [{value: "residual", label: "补充实际退瓶余量"}]
+      : [{value: "accept-reading", label: "确认原始读数有效（不调整基线）"}, ...(row.reading > 0 ? [{value: "baseline-reset", label: "确认仪表校准，建立新基准"}] : [])];
+    if (oldDecision) options.push({value: "remove", label: "撤销本条核对"});
+    const select = document.getElementById("ledgerAction");
+    select.innerHTML = options.map(item => `<option value="${item.value}">${item.label}</option>`).join("");
+    const residual = document.getElementById("ledgerResidual");
+    residual.value = row.removedResidual ?? oldDecision?.removedResidual ?? "";
+    residual.max = String(row.consumption ?? 0);
+    document.getElementById("ledgerResidualLabel").textContent = `实际退瓶余量（${row.unit}）`;
+    document.getElementById("ledgerChangeQuantity").value = oldDecision?.quantity ?? input?.changes[recordDay] ?? 1;
+    const dateSelect = document.getElementById("ledgerChangeDate");
+    dateSelect.innerHTML = input.samples.slice(1).map(sample => `<option value="${sample.date}">${sample.date}</option>`).join("");
+    dateSelect.value = oldDecision?.eventDate || day;
+    document.getElementById("ledgerChangeRecord").textContent = operationReview ? `源表记录日期：${recordDay}` : "";
+    document.getElementById("ledgerError").textContent = "";
+    updateLedgerReviewFields();
+    dialog.showModal();
+  }
+
+  function updateLedgerReviewFields() {
+    const action = document.getElementById("ledgerAction").value;
+    const residualVisible = ["residual", "confirm-change"].includes(action);
+    document.getElementById("ledgerResidualField").hidden = !residualVisible;
+    document.getElementById("ledgerResidual").disabled = !residualVisible;
+    document.getElementById("ledgerResidual").required = action === "residual";
+    if (action === "confirm-change") document.getElementById("ledgerResidual").removeAttribute("max");
+    document.getElementById("ledgerChangeFields").hidden = action !== "confirm-change";
+    document.getElementById("ledgerConsequence").textContent = action === "baseline-reset"
+      ? "本条读数将作为新的计算基准。基准差额单独记录，不计作气体消耗。"
+      : action === "residual" ? "库存耗减保留原值，另列扣除实际退瓶余量后的用量。切换设定值不会代替实际余量。"
+      : action === "confirm-change" ? "按确认日期结算库存耗减。实际退瓶余量可留空，未提供时不会估算或扣除。"
+      : action === "reject-change" ? "保留核对记录，不再使用这条源表操作数量；仍按有效读数计算。"
+      : action === "remove" ? "撤销该核对记录，并依据原始数据重新计算。" : "解除本条零值或突跳隔离，但不改变历史基准。长期基线偏移仍需核对仪表校准。";
+  }
+
+  async function saveLedgerReview(event) {
+    event.preventDefault();
+    const dialog = document.getElementById("ledgerDialog"), button = document.getElementById("ledgerSave");
+    const [no, day] = dialog.dataset.key.split("|");
+    const row = DATA.daily.find(item => item.no === Number(no) && item.date === day);
+    if (!row || button.disabled) return;
+    if (dialog.dataset.generation !== String(dataGeneration)) {
+      document.getElementById("ledgerError").textContent = "数据已更新，请关闭后重新打开此项核对。"; return;
+    }
+    if (!await beginDataOperation()) return;
+    const action = document.getElementById("ledgerAction").value;
+    const overrides = {...DATA.calculationOverrides}, key = overrideKeyFor(row.id, day);
+    try {
+      if (action === "remove") delete overrides[key];
+      else {
+        const residualText = document.getElementById("ledgerResidual").value.trim();
+        const residual = Number(residualText);
+        if (action === "residual" && (!residualText || !Number.isFinite(residual) || residual < 0 || residual > row.consumption)) throw new Error("退瓶余量须介于 0 与本次库存耗减之间");
+        const decision = {action, rawReading: row.rawReading, removedResidual: ["residual", "confirm-change"].includes(action) && residualText ? residual : undefined, confirmedAt: new Date().toISOString()};
+        const input = DATA.calculationInputs.find(item => item.gas.no === row.no);
+        if (action === "confirm-change") {
+          decision.quantity = Number(document.getElementById("ledgerChangeQuantity").value);
+          decision.eventDate = document.getElementById("ledgerChangeDate").value;
+          if (!Number.isSafeInteger(decision.quantity) || decision.quantity <= 0 || !input.samples.slice(1).some(sample => sample.date === decision.eventDate)) throw new Error("请填写有效的换瓶数量和日期");
+          if (residualText && (!Number.isFinite(residual) || residual < 0)) throw new Error("实际退瓶余量须为非负数，未知时请留空");
+          if (Object.entries(overrides).some(([otherKey, value]) => otherKey !== key && normalizedId(otherKey.split("|")[0]) === normalizedId(row.id) && value.action === "confirm-change" && value.eventDate === decision.eventDate)) throw new Error("该日期已有换瓶核对，请先核对或撤销原记录");
+        }
+        decision.context = window.GasConsumptionEngine.decisionContext(input.gas, input.samples, input.changes, day, decision, overrides);
+        overrides[key] = decision;
+      }
+      button.disabled = true;
+      button.textContent = "正在保存…";
+      document.getElementById("ledgerCancel").disabled = true;
+      const next = recalculateLedger(DATA, overrides);
+      if (action === "confirm-change") {
+        const conflict = next.dataIssues.find(item => item.no === row.no && item.type === "stale-confirmation" && [day, overrides[key].eventDate].includes(item.date));
+        if (conflict) throw new Error(conflict.message);
+      }
+      if (action === "confirm-change" && overrides[key].removedResidual !== undefined) {
+        const settled = next.daily.find(item => item.no === row.no && item.date === overrides[key].eventDate);
+        if (settled?.removedResidual === null) throw new Error("退瓶余量无法应用，请核对读数和本次耗减，或将未知余量留空");
+      }
+      const saved = await persistDataToLocalBackend(next);
+      if (!saved.ok) throw new Error(`${saved.uncertain ? "保存结果未确认，请重新加载核实" : "核对未保存"}：${saved.error || "请重新加载后再试"}`);
+      activateData(next); dialog.close(); render();
+      showFeedback("核对记录已保存，用量已重新计算", "success");
+    } catch (error) {
+      document.getElementById("ledgerError").textContent = error.message;
+    } finally {
+      button.disabled = false;
+      button.textContent = "保存核对";
+      document.getElementById("ledgerCancel").disabled = false;
+      endDataOperation();
+      dialog.dataset.generation = String(dataGeneration);
+    }
+  }
+
+  function overrideKeyFor(id, day) {
+    const canonical = `${normalizedId(id)}|${day}`;
+    return Object.keys(DATA.calculationOverrides || {}).find(key => `${normalizedId(key.split("|")[0])}|${key.split("|")[1]}` === canonical) || canonical;
   }
 
   function recordConsumption(row) {
@@ -1223,6 +1338,9 @@
       unit,
       total: groupSum(records, (row) => row.unit).get(unit) || 0,
       count: records.filter((row) => row.unit === unit).length,
+      reviewCount: records.filter(row => row.unit === unit && row.consumption === null).length,
+      intervalCount: records.filter(row => row.unit === unit && row.isInterval).length,
+      residualUnknown: records.some(row => row.unit === unit && row.consumptionBasis === "inventory-depletion" && row.removedResidual === null),
     }));
   }
 
@@ -1284,16 +1402,19 @@
       <div class="three-column">
         ${totals
           .map((item) => {
-            const delta = comparisonTotals ? formatDelta(item.total, comparisonTotals.get(item.unit) || 0, item.unit) : note;
+            const previous = comparisonRecords?.filter(row => row.unit === item.unit) || [];
+            const incompleteComparison = !item.count || !previous.length || item.reviewCount || item.intervalCount || item.residualUnknown || previous.some(row => row.consumption === null || row.isInterval || (row.consumptionBasis === "inventory-depletion" && row.removedResidual === null));
+            const detail = [item.reviewCount ? `${item.reviewCount} 项待确认` : "", item.intervalCount ? `${item.intervalCount} 项跨日确认` : "", item.residualUnknown ? "含未扣退瓶余量" : ""].filter(Boolean).join(" · ");
+            const delta = !item.count ? "暂无匹配记录" : incompleteComparison ? detail || "对比日含待确认或跨日数据" : comparisonTotals ? formatDelta(item.total, comparisonTotals.get(item.unit) || 0, item.unit) : "";
             return `
               <div class="unit-card">
                 <div class="unit-icon ${unitClass(item.unit)}" data-icon="${unitIcon(item.unit)}"></div>
                 <div>
                   <div class="unit-title">${escapeHtml(item.unit)}</div>
-                  <div class="unit-value">${formatValue(item.total, item.unit)}</div>
+                  <div class="unit-value">${!item.count ? "--" : item.reviewCount === item.count ? "待确认" : formatValue(item.total, item.unit)}</div>
                   <div class="unit-sub">
-                    <span>${escapeHtml(note)}</span>
-                    <span class="${comparisonTotals ? `unit-delta ${item.total >= (comparisonTotals.get(item.unit) || 0) ? "up" : "down"}` : ""}">${escapeHtml(delta)}</span>
+                    <span>已确认耗减</span>
+                    <span class="${comparisonTotals && !incompleteComparison ? `unit-delta ${item.total >= (comparisonTotals.get(item.unit) || 0) ? "up" : "down"}` : "muted"}">${escapeHtml(delta)}</span>
                   </div>
                 </div>
               </div>
@@ -1374,6 +1495,7 @@
     if (status === "critical") return '<span class="badge critical">低于切换值</span>';
     if (status === "warning") return '<span class="badge warning">接近切换值</span>';
     if (status === "expired") return '<span class="badge expired">已过期</span>';
+    if (status !== "normal") return '<span class="badge">状态待确认</span>';
     return '<span class="badge">正常</span>';
   }
 
@@ -1390,7 +1512,11 @@
     else if (row.calcMode === "inferred-cylinder-change") primary = '<span class="badge change">换瓶</span>';
     else if (row.calcMode === "pressure-meter-change") primary = '<span class="badge change">换瓶（压力监测）</span>';
     else if (row.calcMode === "liquid-fill" && row.change) primary = '<span class="badge fill">充装</span>';
-    const provisional = row.stability === "provisional" ? '<span class="badge provisional">暂估</span>' : "";
+    if (row.quality === "review") primary = '<span class="badge warning">待核对</span>';
+    else if (row.quality === "missing") primary = '<span class="badge warning">读数缺失</span>';
+    else if (row.confirmation) primary = '<span class="badge">已核对</span>';
+    else if (row.pendingDepletion > 0) primary = '<span class="badge">待结转</span>';
+    const provisional = row.isInterval ? '<span class="badge provisional">跨日确认</span>' : "";
     return provisional ? `<span class="badge-group">${primary}${provisional}</span>` : primary;
   }
 
@@ -1407,7 +1533,7 @@
                   <div class="alert-title">${item.title ? escapeHtml(item.title) : gasLabelHtml(item.id)}</div>
                   <div class="alert-meta">${escapeHtml(item.meta || "")}</div>
                 </div>
-                ${item.badge || ""}
+                <div class="ledger-actions">${item.badge || ""}${item.reviewKey ? reviewButton(item.reviewKey) : ""}</div>
               </div>
             `,
           )
@@ -1455,15 +1581,15 @@
             const action = isFill ? "充装" : "换瓶";
             const actionValue = isFill ? formatValue(row.change, row.unit, 2) : `${formatNumber(row.change, 0)} 瓶`;
             const recordedAt = row.date ? `读数时间 ${row.date} 23:00` : "读数时间未提供";
-            const meta = `${recordedAt} / ${action} ${actionValue} / 用量 ${formatValue(row.consumption, row.unit)} / ${formatValue(row.previousReading, row.unit)} -> ${formatValue(row.reading, row.unit)}`;
+            const meta = `${recordedAt} / ${action} ${actionValue} / ${consumptionDescription(row)} / ${formatValue(row.previousReading, row.unit)} -> ${formatValue(row.reading, row.unit)}`;
             return `
-              <div class="alert-item">
+              <div class="alert-item change-record">
                 <span class="unit-icon ${unitClass(row.unit)}" data-icon="${unitIcon(row.unit)}"></span>
                 <div class="alert-main">
                   <div class="alert-title">${gasLabelHtml(row.id)}</div>
                   <div class="alert-meta">${escapeHtml(meta)}</div>
                 </div>
-                ${modeBadge(row)}
+                <div class="ledger-actions">${modeBadge(row)}${!isFill ? reviewButton(`${row.no}|${row.date}`) : ""}</div>
               </div>
             `;
           })
@@ -1594,7 +1720,7 @@
         icon: "alert",
         title: "抄表复核",
         note: `${readingAlerts.length} 项`,
-        summary: "提示无操作记录下的单日突跳且次日回归的读数，建议核对现场抄表。",
+        summary: "隔离可疑零值、异常突跳及缺失读数，等待原表或仪表核对。",
       },
       health: {
         icon: "alert",
@@ -1673,19 +1799,20 @@
             <tr>
               <th>气体 / 气柜</th>
               <th>单位</th>
-              <th class="number">24h用量</th>
+              <th class="number">确认耗减</th>
               <th class="number">23:00读数</th>
               <th class="number">前日读数</th>
               <th class="number">换瓶/充装</th>
               <th class="number">距切换值</th>
               <th>状态</th>
+              <th>核对</th>
             </tr>
           </thead>
           <tbody>
             ${rows
               .map((row) => {
                 const gas = gasByNo.get(row.no);
-                const distance = gas?.latestStatus?.distance;
+                const distance = row.reading !== null && gas && gas.remains !== null ? row.reading - gas.remains : null;
                 return `
                   <tr>
                     <td>
@@ -1695,12 +1822,13 @@
                       </div>
                     </td>
                     <td>${escapeHtml(row.unit)}</td>
-                    <td class="number">${formatValue(row.consumption, row.unit)}</td>
-                    <td class="number">${formatNumber(row.reading, row.unit === "t" ? 2 : 1)}</td>
-                    <td class="number">${formatNumber(row.previousReading, row.unit === "t" ? 2 : 1)}</td>
+                    <td class="number" title="${escapeHtml(consumptionDescription(row))}">${row.consumption === null ? '<span class="muted">待确认</span>' : formatValue(row.consumption, row.unit)}${row.isInterval ? `<small class="ledger-period">${escapeHtml(row.periodStart)} 至 ${escapeHtml(row.periodEnd)}</small>` : ""}</td>
+                    <td class="number">${formatNumber(row.reading, 6)}</td>
+                    <td class="number">${formatNumber(row.previousReading, 6)}</td>
                     <td class="number">${formatNumber(row.change, row.unit === "t" ? 2 : 0)}</td>
                     <td class="number">${distance === null || distance === undefined ? "--" : formatValue(distance, row.unit)}</td>
                     <td>${modeBadge(row)}</td>
+                    <td>${row.reading !== null ? reviewButton(`${row.no}|${row.date}`) : ""}</td>
                   </tr>
                 `;
               })
@@ -1724,6 +1852,7 @@
           unit: row.unit,
           total: 0,
           days: 0,
+          confirmedDays: 0,
           activeDays: 0,
           peak: 0,
           peakDate: "",
@@ -1736,6 +1865,7 @@
       const value = recordConsumption(row);
       item.total += value;
       item.days += 1;
+      if (row.consumption !== null) item.confirmedDays += 1;
       if (value > 0) item.activeDays += 1;
       if (value > item.peak) {
         item.peak = value;
@@ -1761,9 +1891,9 @@
             <tr>
               <th>气体 / 气柜</th>
               <th>单位</th>
-              <th class="number">总用量</th>
-              <th class="number">日均</th>
-              <th class="number">峰值日</th>
+              <th class="number">确认耗减</th>
+              <th class="number">已确认日均</th>
+              <th class="number">确认日峰值</th>
               <th>峰值日期</th>
               <th class="number">换瓶/充装</th>
               <th class="number">最新读数</th>
@@ -1781,9 +1911,9 @@
                       </div>
                     </td>
                     <td>${escapeHtml(row.unit)}</td>
-                    <td class="number">${formatValue(row.total, row.unit)}</td>
-                    <td class="number">${formatValue(row.total / Math.max(row.days, 1), row.unit)}</td>
-                    <td class="number">${formatValue(row.peak, row.unit)}</td>
+                    <td class="number">${row.confirmedDays ? formatValue(row.total, row.unit) : "待确认"}<small class="ledger-period">${escapeHtml(ledgerSummary(records.filter(item => item.no === row.no)))}</small></td>
+                    <td class="number">${row.confirmedDays ? formatValue(row.total / Math.max(row.days, 1), row.unit) : "--"}</td>
+                    <td class="number">${row.confirmedDays ? formatValue(row.peak, row.unit) : "--"}</td>
                     <td>${escapeHtml(row.peakDate || "--")}</td>
                     <td class="number">${row.unit === "t" ? formatValue(row.fills, row.unit, 2) : formatNumber(row.changes, 0)}</td>
                     <td class="number">${formatNumber(row.latestReading, row.unit === "t" ? 2 : 1)}</td>
@@ -1809,6 +1939,7 @@
     if (!days.length || !rows.length) return '<div class="empty-state">暂无热力图数据</div>';
 
     const valueByGasDay = new Map();
+    const recordByGasDay = new Map(visible.map(row => [`${row.no}|${row.date}`, row]));
     visible.forEach((row) => {
       const key = `${row.no}|${row.date}`;
       valueByGasDay.set(key, (valueByGasDay.get(key) || 0) + recordConsumption(row));
@@ -1832,9 +1963,10 @@
                   ${days
                     .map((day, index) => {
                       const value = valueByGasDay.get(`${gas.no}|${day}`) || 0;
-                      const title = `${day} ${gasLabel(gas.id)}: ${formatValue(value, gas.unit)}`;
+                      const record = recordByGasDay.get(`${gas.no}|${day}`);
+                      const title = `${day} ${gasLabel(gas.id)}: ${record ? consumptionDescription(record) : "无读数"}`;
                       const edgeClass = index === 0 ? "edge-start" : index >= days.length - 3 ? "edge-right" : "";
-                      return `<span class="activity-cell ${edgeClass} ${value ? "active" : ""}" style="--heat:${heatOpacity(value, max)}" data-tooltip="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
+                      return `<span tabindex="0" class="activity-cell ${edgeClass} ${value ? "active" : ""} ${record?.consumption === null ? "unconfirmed" : ""}" style="--heat:${heatOpacity(value, max)}" data-tooltip="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
                     })
                     .join("")}
                 </div>
@@ -1877,9 +2009,11 @@
                   ${months
                     .map((month, index) => {
                       const value = valueByGasMonth.get(`${gas.no}|${month}`) || 0;
-                      const title = `${formatMonth(month)} ${gasLabel(gas.id)}: ${formatValue(value, gas.unit)}`;
+                      const monthRows = visible.filter(row => row.no === gas.no && row.date.startsWith(month));
+                      const partial = monthRows.some(row => row.consumption === null);
+                      const title = `${formatMonth(month)} ${gasLabel(gas.id)}: ${confirmedTotal(monthRows) === null ? "耗减未确认" : `确认耗减 ${formatValue(value, gas.unit)}`} / ${ledgerSummary(monthRows)}`;
                       const edgeClass = index === 0 ? "edge-start" : index >= months.length - 3 ? "edge-right" : "";
-                      return `<span class="activity-cell ${edgeClass} ${value ? "active" : ""}" style="--heat:${heatOpacity(value, max)}" data-tooltip="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
+                      return `<span tabindex="0" class="activity-cell ${edgeClass} ${value ? "active" : ""} ${partial ? "unconfirmed" : ""}" style="--heat:${heatOpacity(value, max)}" data-tooltip="${escapeHtml(title)}" aria-label="${escapeHtml(title)}"></span>`;
                     })
                     .join("")}
                 </div>
@@ -1894,14 +2028,16 @@
   function renderYearSummaryTable(records) {
     const rows = aggregateRecords(filteredByUnit(records)).map((row) => {
       const gasRecords = records.filter((item) => item.no === row.no);
-      const monthly = groupSum(gasRecords, (item) => item.date.slice(0, 7));
-      const peak = Array.from(monthly.entries()).sort((a, b) => b[1] - a[1])[0] || ["--", 0];
+      const monthly = unique(gasRecords.map(item => item.date.slice(0, 7))).map(month => [month, confirmedTotal(gasRecords.filter(item => item.date.startsWith(month)))]);
+      const confirmedMonths = monthly.filter(([, value]) => value !== null);
+      const peak = confirmedMonths.slice().sort((a, b) => b[1] - a[1])[0] || ["--", null];
       const lastChange = gasRecords
         .filter((item) => item.change)
         .sort((a, b) => b.date.localeCompare(a.date))[0];
       return {
         ...row,
-        monthCount: monthly.size || 1,
+        monthCount: confirmedMonths.length || 1,
+        partial: gasRecords.some(item => item.consumption === null),
         peakMonth: peak[0],
         peakMonthValue: peak[1],
         changeEvents: gasRecords.filter((item) => item.change).length,
@@ -1917,8 +2053,8 @@
             <tr>
               <th>气体 / 气柜</th>
               <th>单位</th>
-              <th class="number">全年累计</th>
-              <th class="number">月均</th>
+              <th class="number">全年确认耗减</th>
+              <th class="number">已确认月均</th>
               <th>峰值月</th>
               <th class="number">峰值月用量</th>
               <th class="number">换瓶/充装次数</th>
@@ -1937,10 +2073,10 @@
                       </div>
                     </td>
                     <td>${escapeHtml(row.unit)}</td>
-                    <td class="number">${formatValue(row.total, row.unit)}</td>
-                    <td class="number">${formatValue(row.total / row.monthCount, row.unit)}</td>
-                    <td>${row.peakMonth === "--" ? "--" : escapeHtml(formatMonth(row.peakMonth))}</td>
-                    <td class="number">${formatValue(row.peakMonthValue, row.unit)}</td>
+                    <td class="number">${row.confirmedDays ? formatValue(row.total, row.unit) : "待确认"}<small class="ledger-period">${escapeHtml(ledgerSummary(records.filter(item => item.no === row.no)))}</small></td>
+                    <td class="number">${row.confirmedDays ? formatValue(row.total / row.monthCount, row.unit) : "--"}</td>
+                    <td>${row.peakMonth === "--" ? "待确认" : `${escapeHtml(formatMonth(row.peakMonth))}${row.partial ? '<small class="ledger-period">按已确认部分</small>' : ""}`}</td>
+                    <td class="number">${row.peakMonthValue === null ? "待确认" : formatValue(row.peakMonthValue, row.unit)}</td>
                     <td class="number">${formatNumber(row.changeEvents, 0)}</td>
                     <td>${escapeHtml(row.lastChangeDate)}</td>
                   </tr>
@@ -1987,7 +2123,7 @@
 
     const readingAlerts = [
       ...confirmedReadingCorrectionsForDate(state.date),
-      ...dataIssueAlertsForDate(state.date, ["invalid-reading", "missing-latest-reading", "meter-reset", "sudden-zero"]),
+      ...dataIssueAlertsForDate(state.date, ["invalid-reading", "missing-latest-reading", "meter-reset", "zero-review", "fill-review"]),
       ...readingAnomaliesForDate(state.date),
     ].filter((item) => matchText(item.id));
     const healthAlerts = dataHealthAlerts(gasStatusRows, state.date).filter((item) => matchText(item.id));
@@ -2047,7 +2183,7 @@
           ${metricCard("待确认事项", attentionCount, "风险、复核与数据健康", "alert", attentionCount ? "warning" : "", "all")}
           ${metricCard("接近切换值", switchAlerts.length, "按所选日期读数判断", "cylinder", switchAlerts.length ? "warning" : "", "switch")}
           ${metricCard("保质期关注", expiryAlerts.length, `按 ${state.date} 判断`, "hourglass", expiryAlerts.length ? "warning" : "", "expiry")}
-          ${metricCard("抄表复核", readingAlerts.length, "单日突跳并回归的读数", "alert", readingAlerts.length ? "critical" : "", "reading")}
+          ${metricCard("抄表复核", readingAlerts.length, "可疑零值、突跳与缺失", "alert", readingAlerts.length ? "critical" : "", "reading")}
         </div>
 
         ${renderOverviewDetailPanel(state.overviewDetail, switchAlerts, expiryAlerts, readingAlerts, healthAlerts)}
@@ -2091,31 +2227,19 @@
   function trendSeries(records, grain = state.grain) {
     const visible = filteredByUnit(records);
     if (grain === "year") {
-      const totals = groupSum(visible, (row) => row.date.slice(0, 7));
       return DATA.months
         .filter((month) => month.startsWith(state.year))
-        .map((month) => ({
-          label: month.slice(5),
-          value: totals.get(month) || 0,
-        }));
+        .map((month) => trendPoint(visible.filter(row => row.date.startsWith(month)), month));
     }
     const days = unique(records.map((row) => row.date)).sort();
-    const totals = groupSum(visible, (row) => row.date);
-    return days.map((day) => ({
-      label: day.slice(5),
-      value: totals.get(day) || 0,
-    }));
+    return days.map((day) => trendPoint(visible.filter(row => row.date === day), day.slice(5)));
   }
 
   function recentDayTrend() {
     const index = Math.max(dayOptions.indexOf(state.date), 0);
     const days = dayOptions.slice(Math.max(0, index - 6), index + 1);
     const unitRecords = filteredByUsageGasType(DATA.daily.filter((row) => row.unit === state.unit && matchRecord(row)));
-    const totals = groupSum(unitRecords, (row) => row.date);
-    return days.map((day) => ({
-      label: day.slice(5),
-      value: totals.get(day) || 0,
-    }));
+    return days.map((day) => trendPoint(unitRecords.filter(row => row.date === day), day.slice(5)));
   }
 
   function periodLabel() {
@@ -2193,13 +2317,15 @@
           latestReading,
           gas.capacity,
           gas.remains,
-          gas.monitoringMode === "pressure-meter" ? GAS_MONITORING_RULES[gas.id] : null,
+          gas.monitoringMode === "pressure-meter" ? GAS_MONITORING_RULES[normalizedId(gas.id)] : null,
+          gas,
         ),
       };
     });
   }
 
   function readingAnomaliesForDate(day) {
+    if (DATA.algorithmVersion >= 5) return dataIssueAlertsForDate(day, ["reading-spike"]);
     const dayIndex = dayOptions.indexOf(day);
     const nextDay = dayIndex >= 0 ? dayOptions[dayIndex + 1] : null;
     const nextByNo = nextDay ? new Map(DATA.daily.filter((row) => row.date === nextDay).map((row) => [row.no, row])) : new Map();
@@ -2241,7 +2367,7 @@
 
   function confirmedReadingCorrectionsForDate(day) {
     return (DATA.dataCorrections || [])
-      .filter((item) => item.date === day)
+      .filter((item) => item.date === day && item.applied !== false)
       .map((item) => ({
         id: item.id,
         status: "warning",
@@ -2260,6 +2386,7 @@
           ? item.message
           : `${formatValue(item.reading, item.unit)} / ${item.message}`,
         badge: `<span class="badge ${item.severity === "critical" ? "critical" : "warning"}">${item.type === "invalid-reading" ? "已隔离" : "待确认"}</span>`,
+        reviewKey: item.no && DATA.daily.some(row => row.no === item.no && row.date === day && row.reading !== null) ? `${item.no}|${day}` : null,
       }));
   }
 
@@ -2283,14 +2410,15 @@
         return [];
       });
     const issueAlerts = (DATA.dataIssues || [])
-      .filter((item) => ["schema-mismatch", "capacity-drift", "unmatched-change-record", "duplicate-change-record"].includes(item.type))
+      .filter((item) => ["schema-mismatch", "unit-mismatch", "reading-correction-stale", "capacity-drift", "unmatched-change-record", "duplicate-change-record", "baseline-review", "stale-confirmation", "formula-missing", "formula-mismatch"].includes(item.type))
       .filter((item) => item.date === null || item.date === day)
       .map((item) => ({
         id: item.id || `编号 ${item.no}`,
-        kind: item.type === "capacity-drift" ? "配置偏差" : item.type === "schema-mismatch" ? "表格关联" : "操作记录",
+        kind: item.type.startsWith("formula-") ? "源表公式" : item.type === "baseline-review" ? "基线核对" : item.type === "capacity-drift" ? "配置偏差" : item.type === "schema-mismatch" ? "表格关联" : "操作记录",
         status: item.severity === "critical" ? "critical" : "warning",
         meta: item.message,
         badge: `<span class="badge warning">${item.type === "capacity-drift" ? "配置待核对" : "数据待确认"}</span>`,
+        reviewKey: ["baseline-review", "unmatched-change-record", "stale-confirmation"].includes(item.type) && item.no ? `${item.no}|${day}` : null,
       }));
     return [...configurationAlerts, ...issueAlerts];
   }
@@ -2302,12 +2430,12 @@
     const topRows =
       state.grain === "day"
         ? topRecords(visible, 10)
-        : aggregateRows.slice(0, 10).map((row) => ({
+        : aggregateRows.filter(row => row.confirmedDays).slice(0, 10).map((row) => ({
             id: row.id,
             unit: row.unit,
             consumption: row.total,
           }));
-    const total = visible.reduce((sum, row) => sum + recordConsumption(row), 0);
+    const total = confirmedTotal(visible);
     const dayCount = state.grain === "day" ? 1 : unique(records.map((row) => row.date)).length || 1;
     const topItem = topRows[0];
     const changes = visible.reduce((sum, row) => sum + (row.change || 0), 0);
@@ -2321,7 +2449,7 @@
           <section class="panel">
             <div class="panel-header">
               <div class="panel-title"><span data-icon="layout"></span>月内用量强度</div>
-              <div class="panel-note">悬停查看每日用量</div>
+              <div class="panel-note">按确认日归集</div>
             </div>
             <div class="panel-body">
               ${renderDailyActivityHeatmap(visible)}
@@ -2333,7 +2461,7 @@
             <section class="panel">
               <div class="panel-header">
                 <div class="panel-title"><span data-icon="layout"></span>年度月度强度</div>
-                <div class="panel-note">悬停查看月用量</div>
+                <div class="panel-note">按确认月归集</div>
               </div>
               <div class="panel-body">
                 ${renderYearActivityMatrix(visible)}
@@ -2383,15 +2511,15 @@
             ${usageGasTypeSelect()}
           </div>
           <div class="status-strip">
-            <span class="source-chip"><span data-icon="refresh"></span>换瓶补偿已计入</span>
+            <span class="source-chip"><span data-icon="refresh"></span>换瓶按库存平衡核算</span>
             <span class="source-chip"><span data-icon="tank"></span>液氮充装单独计算</span>
           </div>
         </div>
 
         <div class="summary-grid">
           ${metricCard("当前周期", escapeHtml(label), state.usageGasType === "all" ? `${state.unit} 单位` : gasLabel(state.usageGasType), "calendar")}
-          ${metricCard("周期总用量", formatValue(total, state.unit), state.usageGasType === "all" ? "只统计当前单位" : "所选气体类型", unitIcon(state.unit))}
-          ${metricCard("日均用量", formatValue(total / dayCount, state.unit), `${dayCount} 个自然日`, "chart")}
+          ${metricCard("周期确认耗减", total === null ? "待确认" : formatValue(total, state.unit), ledgerSummary(visible), unitIcon(state.unit))}
+          ${metricCard("日均确认耗减", total === null ? "待确认" : formatValue(total / dayCount, state.unit), `${dayCount} 个自然日 / 按确认日归集`, "chart")}
           ${metricCard("换瓶/充装", formatNumber(changes, state.unit === "t" ? 2 : 0), "当前周期记录", "refresh")}
         </div>
 
@@ -3040,6 +3168,8 @@
   }
 
   function render() {
+    activeCharts.forEach(chart => chart.dispose());
+    activeCharts = [];
     chartQueue = [];
     const [title, eyebrow] = titles[state.view];
     document.getElementById("viewTitle").textContent = title;
@@ -3048,11 +3178,15 @@
       button.classList.toggle("active", button.dataset.view === state.view);
     });
 
-    if (state.view === "overview") renderOverview();
-    if (state.view === "usage") renderUsage();
-    if (state.view === "cylinders") renderCylinders();
-    if (state.view === "inventory") renderInventory();
-    if (state.view === "encyclopedia") renderEncyclopedia();
+    if (!DATA.gases.length && state.view !== "encyclopedia") {
+      content.innerHTML = '<div class="empty-state">暂无抄表数据</div>';
+    } else {
+      if (state.view === "overview") renderOverview();
+      if (state.view === "usage") renderUsage();
+      if (state.view === "cylinders") renderCylinders();
+      if (state.view === "inventory") renderInventory();
+      if (state.view === "encyclopedia") renderEncyclopedia();
+    }
 
     hydrateIcons();
     wireDynamicEvents();
@@ -3060,6 +3194,9 @@
   }
 
   function wireDynamicEvents() {
+    document.querySelectorAll("[data-review-record]").forEach(button => {
+      button.addEventListener("click", () => openLedgerReview(button.dataset.reviewRecord));
+    });
     document.querySelectorAll(".segment").forEach((button) => {
       button.addEventListener("click", () => {
         if (button.dataset.unit) {
@@ -3258,12 +3395,7 @@
 
   async function getTauriStatus() {
     if (!isTauriRuntime()) return null;
-    try {
-      return await invokeTauri("get_app_status");
-    } catch (error) {
-      console.error(error);
-      return null;
-    }
+    return invokeTauri("get_app_status");
   }
 
   async function chooseTauriSourceDirectory() {
@@ -3307,34 +3439,37 @@
     if (!isTauriRuntime()) return null;
     const status = await getTauriStatus();
     const latest = status?.latestWorkbook;
-    if (!latest) return null;
+    if (!latest) throw new Error(status?.warning || (status?.sourceDirectory ? "所选目录未找到目标表格，请检查文件名或重新选择来源" : "请先选择来源目录"));
     const payload = await invokeTauri("read_latest_workbook");
     return bytesToFile(payload, latest.name);
   }
 
-  async function persistDataToTauri(data) {
-    if (!isTauriRuntime()) return { ok: false, skipped: true, reason: "not running in Tauri" };
+  async function loadSavedData(attempt = 0) {
+    const generation = dataGeneration;
     try {
-      await invokeTauri("save_parsed_data", { data });
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: error.message || String(error) };
-    }
-  }
-
-  async function loadSavedDataFromTauri() {
-    if (!isTauriRuntime()) return false;
-    try {
-      const saved = await invokeTauri("load_saved_data");
-      if (!saved) return false;
-      if (saved.algorithmVersion !== DATA_ALGORITHM_VERSION) {
-        setImportState("本地缓存使用旧算法，请重新导入或一键更新", true);
+      const snapshot = await dataStore.load();
+      if (generation !== dataGeneration) return false;
+      dataRevision = snapshot.revision;
+      if (!snapshot.data) {
+        setImportState(snapshot.warning || "未加载数据，请导入 Excel", Boolean(snapshot.warning));
         return false;
       }
-      DATA = saved;
-      window.GAS_REPORT_DATA = saved;
-      updateDerivedState();
-      setImportState(`已加载本地数据：${saved.sourceWorkbook || "GasReport"}`);
+      const saved = snapshot.data.algorithmVersion === DATA_ALGORITHM_VERSION ? snapshot.data
+        : recalculateLedger(snapshot.data, window.GasConsumptionEngine.bindLegacyOverrides(snapshot.data));
+      window.GasDataContract.validate(saved);
+      let warning = snapshot.warning;
+      if (snapshot.data.algorithmVersion !== DATA_ALGORITHM_VERSION) {
+        const result = await persistDataToLocalBackend(saved);
+        if (generation !== dataGeneration) return false;
+        if (result.conflict) {
+          if (attempt === 0) return loadSavedData(1);
+          throw new Error("本地数据正在被其他页面更新，请稍后重新加载");
+        }
+        if (!result.ok) warning = `旧缓存已复算，但更新未保存：${result.error}`;
+      }
+      activateData(saved);
+      setImportState(warning || `已加载本地数据：${saved.sourceWorkbook}`, Boolean(warning));
+      if (warning) showFeedback(warning, "warning");
       return true;
     } catch (error) {
       console.error(error);
@@ -3345,8 +3480,9 @@
 
   async function chooseDownloadDirectory() {
     try {
-      if (window.location.protocol === "file:") {
-        window.location.assign("http://127.0.0.1:8765/?choose-source=1");
+      if (!isTauriRuntime() && window.location.protocol === "file:" && !window.showDirectoryPicker) {
+        setImportState("当前浏览器不支持目录授权，请选择最新 Excel 文件");
+        excelInput.click();
         return;
       }
       if (await chooseTauriSourceDirectory()) {
@@ -3381,25 +3517,7 @@
 
   async function getLocalBackendStatus() {
     if (!["http:", "https:"].includes(window.location.protocol)) return null;
-    try {
-      const response = await fetch("/api/status");
-      return await response.json();
-    } catch (_) {
-      return null;
-    }
-  }
-
-  async function hydrateLocalBackendSource() {
-    const status = await getLocalBackendStatus();
-    if (!status?.ok || !status.sourceDirectory) return;
-    backendSourceDirectory = status.sourceDirectory;
-    const latest = status.latestWorkbook;
-    setImportState(
-      latest
-        ? `目录：${backendSourceDirectory} / 最新 ${latest.name}`
-        : `目录：${backendSourceDirectory} / 未找到特气表格`,
-      !latest,
-    );
+    return dataStore.status();
   }
 
   async function chooseBackendSourceDirectory(status) {
@@ -3421,15 +3539,8 @@
     try {
       folderButton.disabled = true;
       setImportState(`正在确认目录：${directoryPath}`);
-      const response = await fetch("/api/source-directory", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: directoryPath }),
-      });
-      const payload = await response.json();
-      if (!response.ok || !payload.ok) {
-        throw new Error(payload.error || `HTTP ${response.status}`);
-      }
+      const payload = await dataStore.setSource(directoryPath);
+      if (!payload.ok) throw new Error(payload.error || "目录确认失败");
       backendSourceDirectory = payload.sourceDirectory || backendSourceDirectory || "已选择目录";
       downloadDirectoryHandle = null;
       folderSnapshotFiles = [];
@@ -3455,31 +3566,27 @@
 
   async function latestWorkbookFromBackend() {
     if (!["http:", "https:"].includes(window.location.protocol)) return null;
-    try {
-      const response = await fetch("/api/latest-workbook");
-      if (!response.ok) return null;
-      const blob = await response.blob();
-      const name = response.headers.get("X-File-Name") || "特气每日用量记录表2026年最新版.xlsx";
-      return new File([blob], name, {
-        type: blob.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        lastModified: Date.now(),
-      });
-    } catch (_) {
-      return null;
-    }
+    const response = await dataStore.request("/api/latest-workbook");
+    const blob = await response.blob();
+    const name = decodeURIComponent(response.headers.get("X-File-Name") || "特气每日用量记录表2026年最新版.xlsx");
+    return new File([blob], name, {
+      type: blob.type || "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      lastModified: Date.now(),
+    });
   }
 
   async function updateFromDownloadDirectory() {
+    if (!isTauriRuntime() && window.location.protocol === "file:" && !downloadDirectoryHandle) {
+      setImportState("请选择最新 Excel 文件更新本地数据");
+      excelInput.click();
+      return;
+    }
+    if (!await beginDataOperation()) return;
     try {
-      if (window.location.protocol === "file:") {
-        window.location.assign("http://127.0.0.1:8765/?refresh-source=1");
-        return;
-      }
-      refreshButton.disabled = true;
       const tauriFile = await latestWorkbookFromTauri();
       if (tauriFile) {
         setImportState(`正在读取目录最新表格：${tauriFile.name}`);
-        await handleExcelFile(tauriFile);
+        await handleExcelFile(tauriFile, {operationHeld: true});
         return;
       }
       let files = [];
@@ -3487,6 +3594,7 @@
       if (downloadDirectoryHandle) {
         files = await collectMatchingDirectoryFiles(downloadDirectoryHandle);
         sourceLabel = downloadDirectoryHandle.name;
+        if (!files.length) throw new Error(`所选目录未找到目标表格：${sourceLabel}`);
       } else if (folderSnapshotFiles.length) {
         files = folderSnapshotFiles;
         sourceLabel = folderNameFromFiles(files);
@@ -3499,14 +3607,14 @@
           return;
         }
         setImportState(`正在读取最新表格：${latest.name}`);
-        await handleExcelFile(latest);
+        await handleExcelFile(latest, {operationHeld: true});
         return;
       }
 
       const backendFile = await latestWorkbookFromBackend();
       if (backendFile) {
         setImportState(`正在读取目录最新表格：${backendFile.name}`);
-        await handleExcelFile(backendFile);
+        await handleExcelFile(backendFile, {operationHeld: true});
         return;
       }
       setImportState("请先选择来源目录或导入 Excel 文件", true);
@@ -3514,35 +3622,21 @@
       console.error(error);
       setImportState(`一键更新失败：${error.message || "无法读取目录"}`, true);
     } finally {
-      refreshButton.disabled = false;
+      endDataOperation();
     }
   }
 
   async function persistDataToLocalBackend(data) {
-    const nativeResult = await persistDataToTauri(data);
-    if (nativeResult.ok) return nativeResult;
-    if (isTauriRuntime()) return nativeResult;
-
-    if (!["http:", "https:"].includes(window.location.protocol)) {
-      return { ok: false, skipped: true, reason: "not served from local backend" };
-    }
     try {
-      const response = await fetch("/api/save-data", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ data }),
-      });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok || !payload.ok) {
-        return { ok: false, error: payload.error || `HTTP ${response.status}` };
-      }
-      return { ok: true, payload };
+      const result = await dataStore.save(data, dataRevision);
+      if (result.ok) dataRevision = result.revision;
+      return result;
     } catch (error) {
       return { ok: false, error: error.message || "local backend unavailable" };
     }
   }
 
-  async function handleExcelFile(file) {
+  async function handleExcelFile(file, {operationHeld = false} = {}) {
     if (!file) return;
     if (!window.XLSX) {
       setImportState("Excel 解析库未加载", true);
@@ -3553,71 +3647,41 @@
       showFeedback("导入失败：文件超过 50 MB", "error");
       return;
     }
-    const previousData = DATA;
+    if (!operationHeld && !await beginDataOperation()) return;
     try {
-      importButton.disabled = true;
-      folderButton.disabled = true;
-      refreshButton.disabled = true;
       setImportState(`正在导入：${file.name}`);
       const buffer = await file.arrayBuffer();
       const workbook = XLSX.read(buffer, { type: "array", cellDates: true });
-      const nextData = buildDataFromWorkbook(workbook, file.name);
-      DATA = nextData;
-      window.GAS_REPORT_DATA = nextData;
-      state.view = "overview";
-      state.grain = "day";
-      state.date = nextData.overview.latestDailyDate || nextData.overview.latestReadingDate || nextData.readingDateRange?.dailyEnd;
-      state.month = nextData.months[nextData.months.length - 1];
-      state.year = nextData.years[nextData.years.length - 1];
-      state.usageGasType = "all";
-      clearSearchFilter();
-      state.unit = nextData.units.includes("psi") ? "psi" : nextData.units[0];
-      state.overviewRankUnit = nextData.units.includes(state.overviewRankUnit)
-        ? state.overviewRankUnit
-        : nextData.units.includes("psi")
-          ? "psi"
-          : nextData.units[0];
-      updateDerivedState();
-      render();
+      const nextData = buildDataFromWorkbook(workbook, file.name, DATA.calculationOverrides || {}, DATA.dataCorrections || []);
       const persisted = await persistDataToLocalBackend(nextData);
       if (persisted.ok) {
+        activateData(nextData, {latest: true});
+        render();
         setImportState(`已固定：${file.name}`);
+        showFeedback(`已更新至 ${nextData.overview.latestDailyDate}，数据已保存`, "success");
       } else {
-        setImportState(`已导入但未固定：${file.name}`, true);
+        throw new Error(`${persisted.uncertain ? "保存结果未确认，请重新加载核实" : "未保存"}：${persisted.error || "本地存储不可用"}`);
       }
     } catch (error) {
       console.error(error);
-      DATA = previousData;
-      window.GAS_REPORT_DATA = previousData;
-      updateDerivedState();
-      render();
       setImportState(`导入失败：${error.message || "无法解析文件"}`, true);
+      showFeedback(`导入未完成：${error.message || "无法解析文件"}`, "error");
     } finally {
-      importButton.disabled = false;
-      folderButton.disabled = false;
       excelInput.value = "";
-      refreshButton.disabled = false;
+      if (!operationHeld) endDataOperation();
     }
   }
 
   function init() {
+    document.getElementById("ledgerForm").addEventListener("submit", saveLedgerReview);
+    document.getElementById("ledgerAction").addEventListener("change", updateLedgerReviewFields);
+    document.getElementById("ledgerCancel").addEventListener("click", () => document.getElementById("ledgerDialog").close());
+    document.getElementById("ledgerDialog").addEventListener("cancel", event => { if (document.getElementById("ledgerSave").disabled) event.preventDefault(); });
+    window.addEventListener("resize", () => activeCharts.forEach(chart => chart.resize()), {passive: true});
     updateDerivedState();
-    if (!isTauriRuntime()) hydrateLocalBackendSource();
-    loadSavedDataFromTauri().then((loaded) => {
-      if (loaded) render();
-      else {
-        getTauriStatus().then((status) => {
-          if (!status?.sourceDirectory) return;
-          const latest = status.latestWorkbook;
-          setImportState(
-            latest
-              ? `目录：${status.sourceDirectory} / 最新 ${latest.name}`
-              : `目录：${status.sourceDirectory} / 未找到特气表格`,
-            !latest,
-          );
-        });
-      }
-    });
+    setDataControlsBusy(true);
+    initialization = loadSavedData().then((loaded) => { if (loaded) render(); })
+      .finally(() => setDataControlsBusy(false));
 
     document.querySelectorAll(".nav-item").forEach((button) => {
       button.addEventListener("click", () => {
@@ -3677,15 +3741,7 @@
     hydrateIcons();
     render();
 
-    const locationUrl = new URL(window.location.href);
-    const shouldChooseSource = locationUrl.searchParams.get("choose-source") === "1";
-    const shouldRefreshSource = locationUrl.searchParams.get("refresh-source") === "1";
-    if (shouldChooseSource || shouldRefreshSource) {
-      locationUrl.searchParams.delete("choose-source");
-      locationUrl.searchParams.delete("refresh-source");
-      window.history.replaceState({}, "", locationUrl.toString());
-      window.setTimeout(() => (shouldChooseSource ? chooseDownloadDirectory() : updateFromDownloadDirectory()), 120);
-    }
+    // Importing is always an explicit user action, never triggered by a URL query.
   }
 
   init();

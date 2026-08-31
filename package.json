@@ -1,9 +1,10 @@
 {
   "name": "gasreport",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --test tests/test_frontend.cjs tests/test_contract.cjs tests/test_store.cjs tests/test_release_safety.cjs",
     "build:tauri:dist": "node scripts/build_tauri_dist.mjs",
     "check:release-safety": "node scripts/check_release_safety.mjs",
     "tauri": "tauri",
@@ -11,7 +12,8 @@
     "tauri:build": "tauri build"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0"
+    "@tauri-apps/cli": "^2.0.0",
+    "fake-indexeddb": "6.2.5"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

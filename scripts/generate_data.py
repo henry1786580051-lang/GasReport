@@ -8,11 +8,24 @@ from typing import Any
 
 import openpyxl
 
+try:
+    from .consumption_engine import reconcile_series, bind_legacy_overrides
+    from .formula_quality import inspect_formula_quality
+    from .data_contract import ALGORITHM_VERSION, validate_data
+    from .local_store import LocalStore
+    from .workbook_model import as_date, as_number, clean_text, normalized_id, normalize_unit, normalized_change_id
+except ImportError:
+    from consumption_engine import reconcile_series, bind_legacy_overrides
+    from formula_quality import inspect_formula_quality
+    from data_contract import ALGORITHM_VERSION, validate_data
+    from local_store import LocalStore
+    from workbook_model import as_date, as_number, clean_text, normalized_id, normalize_unit, normalized_change_id
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKBOOK_PATH = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else ROOT / "特气每日用量记录表2026年最新版.xlsx"
 OUTPUT_PATH = ROOT / "src" / "data.js"
-DATA_ALGORITHM_VERSION = 4
+DATA_ALGORITHM_VERSION = ALGORITHM_VERSION
 GAS_MONITORING_RULES = {
     "SIF4-GC-01": {
         "mode": "pressure-meter",
@@ -22,39 +35,6 @@ GAS_MONITORING_RULES = {
         "switchUnit": "psi",
     }
 }
-CONFIRMED_READING_CORRECTIONS = {
-    ("200PPMSIH4/H2-GC-01", "2026-06-18"): {
-        "recorded": 5548.0,
-        "corrected": 2248.0,
-        "reason": "已确认的抄表错误",
-    },
-}
-
-
-def as_date(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    return None
-
-
-def as_number(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
-
-
-def clean_text(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
-
-
-def normalized_id(value: Any) -> str:
-    return "".join(clean_text(value).upper().replace("％", "%").split())
 
 
 def percentile(values: list[float], ratio: float) -> float | None:
@@ -107,20 +87,20 @@ def round_value(value: float | None, digits: int = 3) -> float | None:
 def corrected_reading(
     gas_id: str,
     day: str,
+    unit: str,
     value: float | None,
     corrections: dict[tuple[str, str], dict[str, Any]],
+    issues: list,
+    no: int,
 ) -> float | None:
-    correction = CONFIRMED_READING_CORRECTIONS.get((gas_id.upper(), day))
-    if correction is None or value != correction["recorded"]:
+    correction = corrections.get((normalized_id(gas_id), day))
+    if correction is None:
         return value
-    corrections[(gas_id, day)] = {
-        "id": gas_id,
-        "date": day,
-        "unit": "psi",
-        "recorded": correction["recorded"],
-        "corrected": correction["corrected"],
-        "reason": correction["reason"],
-    }
+    if unit != normalize_unit(correction['unit']) or value not in [correction['recorded'], correction['corrected']]:
+        issues.append(dict(type='reading-correction-stale', severity='warning', no=no, id=gas_id, date=day, unit=unit,
+                           message='源表读数或单位已变化，原本地修正未应用，请重新核对。'))
+        return value
+    correction['applied'] = value == correction['recorded']
     return correction["corrected"]
 
 
@@ -269,7 +249,8 @@ def inventory_depletion_step(
     if baseline is None:
         return 0.0, current, "baseline-initialized", "none", 0.0
 
-    depletion = baseline - current
+    depletion = round(baseline - current, 6)
+    tolerance = round(tolerance, 6)
     if depletion > tolerance:
         return depletion, current, "conservation-baseline-rule", "none", 0.0
     if depletion > 0:
@@ -287,7 +268,11 @@ def status_for_reading(
     capacity: float | None,
     remains: float | None,
     monitoring_rule: dict[str, Any] | None = None,
+    dimensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    unknown = {"status": "none", "distance": None, "usablePercent": None, "threshold": None}
+    if dimensions and normalize_unit(dimensions['unit']) != normalize_unit(dimensions['switchUnit']):
+        return unknown
     if monitoring_rule and monitoring_rule.get("mode") == "pressure-meter":
         if latest is None or latest <= 0:
             return {"status": "none", "distance": None, "usablePercent": None, "threshold": None}
@@ -299,7 +284,7 @@ def status_for_reading(
             "usablePercent": None,
             "threshold": round_value(threshold),
         }
-    if latest is None or capacity is None or remains is None or latest <= 0:
+    if (dimensions and normalize_unit(dimensions['unit']) != normalize_unit(dimensions['capacityUnit'])) or latest is None or capacity is None or remains is None or latest <= 0 or capacity <= remains:
         return {
             "status": "none",
             "distance": None,
@@ -331,12 +316,13 @@ def sum_consumption(records: list[dict[str, Any]]) -> float:
     return sum((row.get("consumption") or 0) for row in records)
 
 
-def build_data() -> dict[str, Any]:
+def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str, Any]:
     wb = openpyxl.load_workbook(WORKBOOK_PATH, data_only=True)
     reading = wb["Reading Taken"]
     gas_change = wb["Gas  Change"]
     fab = wb["S.G-FAB"]
     inventory = wb["Cylinder Inventory"]
+    data_issues: list[dict[str, Any]] = []
 
     reading_row_numbers = [
         row
@@ -365,6 +351,10 @@ def build_data() -> dict[str, Any]:
         (day, col)
         for day, col, _ in reading_date_candidates[: latest_candidate_index + 1]
     ]
+    if len(reading_dates) < 2:
+        raise ValueError('Reading Taken 至少需要两个有效日期列')
+    if any(a[0] >= b[0] for a, b in zip(reading_dates, reading_dates[1:])):
+        raise ValueError('Reading Taken 日期必须按时间递增且不能重复')
     latest_population = reading_date_candidates[latest_candidate_index][2]
     trailing_blank_date_columns = len(reading_date_candidates) - latest_candidate_index - 1
 
@@ -372,51 +362,75 @@ def build_data() -> dict[str, Any]:
     for col in range(3, gas_change.max_column + 1):
         current_date = as_date(gas_change.cell(2, col).value)
         if current_date:
+            if current_date.isoformat() in change_date_cols:
+                raise ValueError(f'Gas Change 存在重复日期：{current_date.isoformat()}')
             change_date_cols[current_date.isoformat()] = col
 
     fab_by_no: dict[int, dict[str, Any]] = {}
     fab_by_id: dict[str, dict[str, Any]] = {}
-    for row in range(4, fab.max_row + 1):
+    for row in range(1, fab.max_row + 1):
         no = as_number(fab.cell(row, 1).value)
         gas_id = clean_text(fab.cell(row, 3).value)
         if no is None or not gas_id:
             continue
         item = {
             "no": int(no),
-            "unit": clean_text(fab.cell(row, 2).value),
+            "unit": normalize_unit(fab.cell(row, 2).value),
             "gasCabinet": gas_id,
             "capacity": as_number(fab.cell(row, 4).value),
             "remains": as_number(fab.cell(row, 9).value),
         }
+        if normalized_id(gas_id) in fab_by_id:
+            raise ValueError(f'S.G-FAB 存在重复气柜标识：{gas_id}')
         fab_by_no[int(no)] = item
         fab_by_id[normalized_id(gas_id)] = item
 
-    change_by_no: dict[int, dict[str, float]] = {}
+    change_by_no, change_by_id = {}, {}
     for row in range(3, gas_change.max_row + 1):
         no = as_number(gas_change.cell(row, 1).value)
         if no is None:
             continue
         no_int = int(no)
-        change_by_no[no_int] = {}
+        gas_id = clean_text(gas_change.cell(row, 2).value)
+        changes = {}
         for day, col in change_date_cols.items():
             value = as_number(gas_change.cell(row, col).value)
             if value:
-                change_by_no[no_int][day] = value
+                changes[day] = value
+        if not gas_id:
+            if changes:
+                raise ValueError(f'Gas Change 编号 {no_int} 有操作记录但缺少气柜标识')
+            continue
+        if normalized_change_id(gas_id) in change_by_id:
+            raise ValueError(f'Gas Change 存在重复气柜标识：{gas_id}')
+        item = dict(no=no_int, id=gas_id, changes=changes)
+        change_by_id[normalized_change_id(gas_id)] = item
+        change_by_no[no_int] = item
 
+    calculation_inputs = []
+    calculation_overrides = calculation_overrides or {}
     gases: list[dict[str, Any]] = []
     daily: list[dict[str, Any]] = []
-    corrections: dict[tuple[str, str], dict[str, Any]] = {}
-    data_issues: list[dict[str, Any]] = []
+    corrections = {(normalized_id(item['id']), item['date']): dict(item, applied=False) for item in (reading_corrections or [])}
+    seen_numbers, seen_ids = set(), set()
     latest_reading_date = reading_dates[-1][0] if reading_dates else None
 
     for row in range(3, reading.max_row + 1):
         no = as_number(reading.cell(row, 1).value)
-        unit = clean_text(reading.cell(row, 2).value)
+        unit = normalize_unit(reading.cell(row, 2).value)
         gas_id = clean_text(reading.cell(row, 3).value)
         if no is None or not gas_id:
             continue
 
         no_int = int(no)
+        if not unit:
+            raise ValueError(f'{gas_id} 缺少 Reading Taken 计量单位')
+        if no != no_int or no < 0 or no_int in seen_numbers:
+            raise ValueError(f'Reading Taken 编号无效或重复：{no_int}')
+        if normalized_id(gas_id) in seen_ids:
+            raise ValueError(f'Reading Taken 存在重复气柜标识：{gas_id}')
+        seen_numbers.add(no_int)
+        seen_ids.add(normalized_id(gas_id))
         fab_for_no = fab_by_no.get(no_int)
         fab_for_id = fab_by_id.get(normalized_id(gas_id))
         fab_row = fab_for_id or {}
@@ -447,15 +461,20 @@ def build_data() -> dict[str, Any]:
             )
         capacity = fab_row.get("capacity")
         remains = fab_row.get("remains")
-        monitoring_rule = GAS_MONITORING_RULES.get(gas_id)
+        monitoring_rule = GAS_MONITORING_RULES.get(normalized_id(gas_id))
         switch_value = monitoring_rule.get("switchThreshold") if monitoring_rule else remains
         mode = measurement_mode(unit, gas_id)
         capacity_unit = monitoring_rule.get("capacityUnit") if monitoring_rule else fab_row.get("unit") or unit
+        switch_unit = monitoring_rule.get('switchUnit') if monitoring_rule else fab_row.get('unit') or unit
+        if (not monitoring_rule and normalize_unit(capacity_unit) != unit) or normalize_unit(switch_unit) != unit:
+            data_issues.append(dict(type='unit-mismatch', severity='warning', no=no_int, id=gas_id, date=None, unit=unit,
+                                    message='读数与容量或切换值的单位不一致，未计算跨单位余量或推断换瓶。'))
         raw_readings: dict[str, float | None] = {}
         readings: dict[str, float | None] = {}
         for day, col in reading_dates:
-            raw_value = corrected_reading(gas_id, day, as_number(reading.cell(row, col).value), corrections)
-            raw_readings[day] = raw_value
+            original = as_number(reading.cell(row, col).value)
+            raw_value = corrected_reading(gas_id, day, unit, original, corrections, data_issues, no_int)
+            raw_readings[day] = original
             issue = hard_reading_issue(raw_value, unit, capacity, capacity_unit, monitoring_rule)
             if issue:
                 readings[day] = None
@@ -475,10 +494,11 @@ def build_data() -> dict[str, Any]:
                 readings[day] = raw_value
 
         valid_positive = [value for value in readings.values() if value is not None and value > 0]
-        observed_full = capacity
+        observed_full = capacity if normalize_unit(capacity_unit) == unit else None
         if (
             mode == "depleting-inventory"
             and monitoring_rule is None
+            and normalize_unit(capacity_unit) == unit
             and capacity is not None
             and capacity > 0
         ):
@@ -495,7 +515,7 @@ def build_data() -> dict[str, Any]:
                         "date": None,
                         "unit": unit,
                         "reading": round_value(observed_p95),
-                        "message": f"历史高位读数长期高于满瓶设定 {round_value(capacity)} {capacity_unit}，换瓶识别暂按历史高位校准。",
+                        "message": f"历史高位读数长期高于满瓶设定 {capacity:g} {capacity_unit}，换瓶识别暂按历史高位校准。",
                     }
                 )
 
@@ -512,7 +532,8 @@ def build_data() -> dict[str, Any]:
                     "message": "最新日期缺少抄表读数，当日总量为不完整数据。",
                 }
             )
-        status = status_for_reading(latest_value, capacity, remains, monitoring_rule)
+        status = status_for_reading(latest_value, capacity, remains, monitoring_rule,
+                                    dict(unit=unit, capacityUnit=capacity_unit, switchUnit=switch_unit))
 
         gases.append(
             {
@@ -522,7 +543,7 @@ def build_data() -> dict[str, Any]:
                 "capacity": round_value(capacity),
                 "capacityUnit": capacity_unit,
                 "remains": round_value(switch_value),
-                "switchUnit": monitoring_rule.get("switchUnit") if monitoring_rule else unit,
+                "switchUnit": switch_unit,
                 "monitoringMode": monitoring_rule.get("mode") if monitoring_rule else "standard",
                 "measurementMode": mode,
                 "observedFullLevel": round_value(observed_full),
@@ -532,259 +553,35 @@ def build_data() -> dict[str, Any]:
             }
         )
 
-        is_liquid_inventory = mode == "liquid-inventory"
-        is_cumulative_meter = mode == "cumulative-meter"
-        accepted_baseline = readings.get(reading_dates[0][0]) if reading_dates else None
-        day_index = {day: index for index, (day, _) in enumerate(reading_dates)}
-        raw_changes = change_by_no.get(no_int, {})
-        adjusted_changes: dict[str, dict[str, Any]] = {}
-        if is_liquid_inventory:
-            adjusted_changes = {
-                day: {"value": value, "sourceDate": day, "offset": 0}
-                for day, value in raw_changes.items()
-                if day in day_index
-            }
-        elif not is_cumulative_meter:
-            pending_change_records: list[tuple[str, float, int | None]] = []
-            for recorded_day, value in raw_changes.items():
-                index = day_index.get(recorded_day)
-                if index is not None and index > 0:
-                    previous_day = reading_dates[index - 1][0]
-                    if recorded_cylinder_change(
-                        readings.get(previous_day),
-                        readings.get(recorded_day),
-                        observed_full,
-                        remains,
-                        monitoring_rule,
-                    ):
-                        adjusted_changes[recorded_day] = {
-                            "value": value,
-                            "sourceDate": recorded_day,
-                            "offset": 0,
-                        }
-                        continue
-                pending_change_records.append((recorded_day, value, index))
-
-            for recorded_day, value, index in pending_change_records:
-                target_day: str | None = None
-                if index is not None:
-                    for candidate_index in (index - 1, index + 1):
-                        if candidate_index <= 0 or candidate_index >= len(reading_dates):
-                            continue
-                        candidate_day = reading_dates[candidate_index][0]
-                        candidate_previous = reading_dates[candidate_index - 1][0]
-                        if inferred_cylinder_change(
-                            readings.get(candidate_previous),
-                            readings.get(candidate_day),
-                            observed_full,
-                            remains,
-                            monitoring_rule,
-                        ):
-                            target_day = candidate_day
-                            break
-                if target_day is None:
-                    data_issues.append(
-                        {
-                            "type": "unmatched-change-record",
-                            "severity": "warning",
-                            "no": no_int,
-                            "id": gas_id,
-                            "date": recorded_day,
-                            "unit": unit,
-                            "message": "操作记录与当日及相邻日期的读数变化不一致，未计入用量。",
-                        }
-                    )
-                    continue
-                if target_day in adjusted_changes:
-                    data_issues.append(
-                        {
-                            "type": "duplicate-change-record",
-                            "severity": "warning",
-                            "no": no_int,
-                            "id": gas_id,
-                            "date": recorded_day,
-                            "unit": unit,
-                            "message": "相邻日期已有同一次换瓶记录，本条未重复计数。",
-                        }
-                    )
-                    continue
-                adjusted_changes[target_day] = {
-                    "value": value,
-                    "sourceDate": recorded_day,
-                    "offset": day_index[target_day] - index if index is not None else 0,
-                }
-        tolerance_capacity = capacity if unit.lower() == clean_text(capacity_unit).lower() else None
-        noise_tolerance = adaptive_reading_tolerance(
-            unit,
-            tolerance_capacity,
-            accepted_baseline,
-            [(day, readings.get(day)) for day, _ in reading_dates],
-            set(adjusted_changes),
+        samples = [{"date": day, "value": readings.get(day), "rawValue": raw_readings.get(day)}
+                   for day, _ in reading_dates]
+        operation, operation_by_no = change_by_id.get(normalized_id(gas_id)), change_by_no.get(no_int)
+        if (operation and operation['no'] != no_int) or (operation_by_no and normalized_change_id(operation_by_no['id']) != normalized_id(gas_id)):
+            data_issues.append(dict(type='schema-mismatch', severity='warning', no=no_int, id=gas_id, date=None, unit=unit,
+                                    message='Gas Change 编号与气柜标识不一致，操作仅按气柜标识关联，未使用其他气体的记录。'))
+        raw_changes = operation['changes'] if operation else {}
+        for change_day, quantity in raw_changes.items():
+            if quantity < 0 or (mode != 'liquid-inventory' and (quantity > 9_007_199_254_740_991 or int(quantity) != quantity)):
+                raise ValueError(f'Gas Change {gas_id} {change_day} 数量无效：充装量不能为负数，换瓶数量须为非负整数')
+        calculation_inputs.append({"gas": dict(gases[-1]), "samples": samples, "changes": raw_changes})
+        ledger, ledger_issues, noise = reconcile_series(
+            gases[-1], samples, raw_changes,
+            (inferred_cylinder_change, recorded_cylinder_change, adaptive_reading_tolerance),
+            calculation_overrides,
         )
-        gases[-1]["noiseTolerance"] = round_value(noise_tolerance)
-        for index in range(1, len(reading_dates)):
-            day, current_col = reading_dates[index]
-            previous_day, previous_col = reading_dates[index - 1]
-            direct_previous_value = readings[previous_day]
-            previous_value = direct_previous_value if direct_previous_value is not None else accepted_baseline
-            current_value = readings[day]
-            change_record = adjusted_changes.get(day, {})
-            recorded_change = float(change_record.get("value", 0.0))
-            reading_indicates_change = (
-                not is_liquid_inventory
-                and not is_cumulative_meter
-                and inferred_cylinder_change(previous_value, current_value, observed_full, remains, monitoring_rule)
-            )
-            # Gas Change can be entered a day late or copied independently of the
-            # readings. For cylinders, accept it only when the reading reset agrees.
-            accepted_recorded_change = recorded_change if not is_liquid_inventory else 0.0
-            inferred_change = not is_liquid_inventory and not is_cumulative_meter and not recorded_change and reading_indicates_change
-            change_value = recorded_change if is_liquid_inventory else accepted_recorded_change or (1.0 if inferred_change else 0.0)
-            if (
-                mode == "depleting-inventory"
-                and not change_value
-                and current_value == 0
-                and previous_value is not None
-                and capacity is not None
-                and previous_value >= capacity * 0.25
-            ):
-                data_issues.append(
-                    {
-                        "type": "sudden-zero",
-                        "severity": "warning",
-                        "no": no_int,
-                        "id": gas_id,
-                        "date": day,
-                        "unit": unit,
-                        "reading": 0.0,
-                        "message": "读数从较高余量直接降为 0，用量暂保留但建议核对停用、空瓶或抄表状态。",
-                    }
-                )
-            calculation_baseline = accepted_baseline if accepted_baseline is not None else previous_value
-            raw_delta_consumption = (
-                max(current_value - previous_value, 0)
-                if is_cumulative_meter and previous_value is not None and current_value is not None
-                else max(previous_value - current_value, 0)
-                if previous_value is not None and current_value is not None
-                else None
-            )
+        gases[-1]["noiseTolerance"] = noise
+        daily.extend(ledger)
+        data_issues.extend(ledger_issues)
 
-            consumption: float | None = None
-            calc_mode = "normal"
-            calculation_source = "inferred-cylinder-balance" if inferred_change else "reading-delta-rule"
-            pending_rise = 0.0
-            pending_depletion = 0.0
-            rise_status = "none"
-            if current_value is None:
-                consumption = None
-                calculation_source = "missing-or-invalid-reading"
-            elif is_cumulative_meter:
-                if previous_value is None:
-                    consumption = None
-                    calculation_source = "missing-meter-baseline"
-                elif current_value >= previous_value:
-                    consumption = current_value - previous_value
-                    accepted_baseline = current_value
-                    calculation_source = "cumulative-meter-delta"
-                else:
-                    consumption = None
-                    accepted_baseline = current_value
-                    calculation_source = "cumulative-meter-reset"
-                    data_issues.append(
-                        {
-                            "type": "meter-reset",
-                            "severity": "warning",
-                            "no": no_int,
-                            "id": gas_id,
-                            "date": day,
-                            "unit": unit,
-                            "message": "累计流量计读数回退，需确认清零或回卷值后再计算。",
-                        }
-                    )
-            elif is_liquid_inventory:
-                consumption = reconciled_daily_consumption(
-                    previous_value,
-                    current_value,
-                    calculation_baseline,
-                    change_value,
-                    capacity,
-                    True,
-                    monitoring_rule,
-                )
-                calc_mode = "liquid-fill"
-                calculation_source = "liquid-inventory-balance"
-            elif change_value and capacity is not None:
-                # Settle any sub-tolerance depletion carried from preceding days
-                # before resetting the baseline to the replacement cylinder.
-                calculation_baseline = accepted_baseline if accepted_baseline is not None else previous_value
-                consumption = reconciled_daily_consumption(
-                    previous_value,
-                    current_value,
-                    calculation_baseline,
-                    change_value,
-                    observed_full,
-                    False,
-                    monitoring_rule,
-                )
-                calc_mode = (
-                    "pressure-meter-change"
-                    if monitoring_rule and monitoring_rule.get("mode") == "pressure-meter"
-                    else "inferred-cylinder-change" if inferred_change else "cylinder-change"
-                )
-                if not inferred_change:
-                    calculation_source = "confirmed-cylinder-balance"
-                accepted_baseline = current_value
-            elif previous_value is None:
-                consumption = None
-            elif calculation_baseline is None or (calculation_baseline <= 0 < current_value):
-                consumption = 0
-                accepted_baseline = current_value
-                calculation_source = "activation-baseline"
-            else:
-                consumption, accepted_baseline, calculation_source, rise_status, pending_depletion = (
-                    inventory_depletion_step(calculation_baseline, current_value, noise_tolerance)
-                )
-                pending_rise = max(current_value - calculation_baseline, 0)
-                if direct_previous_value is None and consumption:
-                    calculation_source = "gap-reconciled-rule"
-
-            rebound_adjustment = (
-                max(raw_delta_consumption - consumption, 0)
-                if not is_liquid_inventory
-                and not change_value
-                and raw_delta_consumption is not None
-                and consumption is not None
-                else 0
-            )
-            daily.append(
-                {
-                    "date": day,
-                    "previousDate": previous_day,
-                    "no": no_int,
-                    "id": gas_id,
-                    "unit": unit,
-                    "previousReading": round_value(previous_value),
-                    "reading": round_value(current_value),
-                    "rawReading": round_value(raw_readings.get(day)),
-                    "calculationBaseline": round_value(calculation_baseline),
-                    "rawDeltaConsumption": round_value(raw_delta_consumption),
-                    "consumption": round_value(consumption),
-                    "reboundAdjustment": round_value(rebound_adjustment),
-                    "pendingRise": round_value(pending_rise),
-                    "pendingDepletion": round_value(pending_depletion),
-                    "noiseTolerance": round_value(noise_tolerance),
-                    "riseStatus": rise_status,
-                    "change": round_value(change_value),
-                    "changeRecordedDate": change_record.get("sourceDate"),
-                    "changeRecordOffset": change_record.get("offset"),
-                    "capacity": round_value(capacity),
-                    "remains": round_value(remains),
-                    "calcMode": calc_mode,
-                    "calculationSource": calculation_source,
-                    "stability": "provisional" if day == latest_reading_date else "stable",
-                }
-            )
-
+    if not gases or not daily:
+        raise ValueError('Reading Taken 未生成有效的气体或日用量数据')
+    for item in change_by_id.values():
+        if item['changes'] and normalized_change_id(item['id']) not in seen_ids:
+            data_issues.append(dict(type='schema-mismatch', severity='warning', no=0, id=item['id'], date=None, unit='',
+                                    message='Gas Change 中的操作未找到对应气柜，未套用到同编号的其他气体。'))
+    formula_wb = openpyxl.load_workbook(WORKBOOK_PATH, data_only=False)
+    data_issues.extend(inspect_formula_quality(formula_wb, [day for day, _ in reading_dates], gases))
+    formula_wb.close()
     report_date = date.today()
     inventory_rows: list[dict[str, Any]] = []
     for row in range(2, inventory.max_row + 1):
@@ -823,6 +620,7 @@ def build_data() -> dict[str, Any]:
     latest_day_records = [row for row in daily if row["date"] == latest_reading_date]
     latest_totals_by_unit = {
         unit: round_value(sum_consumption([row for row in latest_day_records if row["unit"] == unit]))
+        if any(row['unit'] == unit and row['consumption'] is not None for row in latest_day_records) else None
         for unit in units
     }
     active_gas_count = sum(1 for item in gases if item["latestReading"] not in (None, 0))
@@ -866,7 +664,7 @@ def build_data() -> dict[str, Any]:
         ),
     }
 
-    return {
+    result = {
         "algorithmVersion": DATA_ALGORITHM_VERSION,
         "sourceWorkbook": WORKBOOK_PATH.name,
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
@@ -885,6 +683,11 @@ def build_data() -> dict[str, Any]:
         "inventory": inventory_rows,
         "dataCorrections": list(corrections.values()),
         "dataIssues": data_issues,
+        "calculationInputs": calculation_inputs,
+        "calculationOverrides": calculation_overrides,
+        "sourceIssues": [item for item in data_issues if item['type'] not in {
+            'zero-review', 'reading-spike', 'baseline-review', 'fill-review', 'meter-reset',
+            'stale-confirmation', 'unmatched-change-record'}],
         "overview": {
             "latestReadingDate": latest_reading_date,
             "latestDailyDate": latest_reading_date,
@@ -895,14 +698,33 @@ def build_data() -> dict[str, Any]:
         },
         "dataQuality": data_quality,
     }
+    wb.close()
+    validate_data(result)
+    return result
+
+
+def load_saved_overrides(path: Path) -> dict[str, Any]:
+    """Preserve operator decisions when regenerating the local cache offline."""
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding='utf-8').strip()
+    prefix = 'window.GAS_REPORT_DATA = '
+    if not text.startswith(prefix):
+        raise ValueError('本地数据格式异常，停止更新以保护已有核对记录')
+    saved = json.loads(text[len(prefix):].removesuffix(';'))
+    overrides = saved.get('calculationOverrides', {}) if isinstance(saved, dict) else {}
+    if not isinstance(overrides, dict):
+        raise ValueError('本地核对记录格式异常，停止更新')
+    return overrides
 
 
 def main() -> None:
-    data = build_data()
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    OUTPUT_PATH.write_text(f"window.GAS_REPORT_DATA = {payload};\n", encoding="utf-8")
-    print(f"Wrote {OUTPUT_PATH}")
+    store = LocalStore(ROOT / '.gasreport' / 'state.json', OUTPUT_PATH)
+    snapshot = store.load()
+    saved = snapshot['data'] or {}
+    data = build_data(bind_legacy_overrides(saved), saved.get('dataCorrections', []))
+    result = store.save(data, snapshot['revision'])
+    print(f"Saved private data revision {result['revision']}")
     print(json.dumps(data["dataQuality"], ensure_ascii=False))
 
 
