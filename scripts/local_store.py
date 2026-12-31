@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 from contextlib import contextmanager
@@ -17,6 +18,19 @@ except ImportError:
 
 class RevisionConflict(ValueError):
     pass
+
+
+TARGET_WORKBOOK_PATTERN = re.compile(r"^特气每日用量记录表(20[0-9]{2})年最新版(?:\s*\([0-9]+\))?\.(xlsx|xlsm|xls)$", re.I)
+
+
+def matching_workbooks(directory: Path) -> list[Path]:
+    """Order by business year first, then modification time within that year."""
+    candidates = []
+    for path in directory.iterdir():
+        match = TARGET_WORKBOOK_PATTERN.fullmatch(path.name)
+        if match and path.is_file():
+            candidates.append((match[1], path.stat().st_mtime_ns, path.name, path))
+    return [item[-1] for item in sorted(candidates, reverse=True)]
 
 
 @contextmanager
@@ -83,8 +97,15 @@ def read_json(path: Path):
     with path.open("rb") as handle:
         raw = handle.read(MAX_DATA_BYTES + 1)
     if len(raw) > MAX_DATA_BYTES:
-        raise ValueError("本地数据超过 32 MB，已停止加载")
+        raise ValueError("本地数据超过 64 MiB，已停止加载")
     return json.loads(raw)
+
+
+def encode_snapshot(snapshot: dict) -> bytes:
+    encoded = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
+    if len(encoded) > MAX_DATA_BYTES:
+        raise ValueError("解析数据超过 64 MiB，拒绝覆盖缓存")
+    return encoded
 
 
 def read_legacy(path: Path):
@@ -93,7 +114,7 @@ def read_legacy(path: Path):
     with path.open("rb") as handle:
         raw = handle.read(MAX_DATA_BYTES + 1)
     if len(raw) > MAX_DATA_BYTES:
-        raise ValueError("旧缓存超过 32 MB")
+        raise ValueError("旧缓存超过 64 MiB")
     text = raw.decode("utf-8").strip()
     prefix = "window.GAS_REPORT_DATA = "
     if not text.startswith(prefix):
@@ -134,7 +155,7 @@ class LocalStore:
         except (ValueError, OSError):
             warning = "旧缓存无法迁移，原文件已保留，请重新导入 Excel。"
             snapshot = dict(storageVersion=1, revision=1, data=None, warning=warning)
-            atomic_write(self.path, json.dumps(snapshot, ensure_ascii=False).encode())
+            atomic_write(self.path, encode_snapshot(snapshot))
             return snapshot, warning
         if legacy:
             warning = None
@@ -157,7 +178,7 @@ class LocalStore:
                     legacy['dataCorrections'] = original_corrections
                     warning = "本地修正配置无效，未应用该配置；旧数据已保留，请检查修正文件。"
             snapshot = dict(storageVersion=1, revision=1, data=legacy, warning=warning)
-            atomic_write(self.path, json.dumps(snapshot, ensure_ascii=False).encode())
+            atomic_write(self.path, encode_snapshot(snapshot))
             return snapshot, warning
         return dict(storageVersion=1, revision=0, data=None), None
 
@@ -172,7 +193,7 @@ class LocalStore:
             shutil.copy2(self.path, self.path.with_name(self.path.name + f".corrupt-{revision}"))
         warning = "缓存损坏，已恢复上一份有效备份；请核对最新日期。" if backup["data"] is not None else "缓存损坏，已隔离保留原文件，请重新导入 Excel。"
         snapshot = dict(storageVersion=1, revision=revision, data=backup["data"], warning=warning)
-        atomic_write(self.path, json.dumps(snapshot, ensure_ascii=False).encode())
+        atomic_write(self.path, encode_snapshot(snapshot))
         return snapshot, warning
 
     def load(self):
@@ -189,10 +210,8 @@ class LocalStore:
             if expected_revision != current["revision"]:
                 raise RevisionConflict("本地数据已被其他页面更新，本次未覆盖。请重新加载后再操作。")
             snapshot = dict(storageVersion=1, revision=current["revision"] + 1, data=data)
-            encoded = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode()
-            if len(encoded) > MAX_DATA_BYTES:
-                raise ValueError("解析数据超过 32 MB，拒绝覆盖缓存")
+            encoded = encode_snapshot(snapshot)
             if current["data"] is not None:
-                atomic_write(self.backup, json.dumps(current, ensure_ascii=False).encode())
+                atomic_write(self.backup, encode_snapshot(current))
             atomic_write(self.path, encoded)
             return {"ok": True, "revision": snapshot["revision"]}

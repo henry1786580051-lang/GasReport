@@ -1,8 +1,17 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ALGORITHM_VERSION: u64 = 6;
-pub const MAX_DATA_BYTES: usize = 32 * 1024 * 1024;
+pub const ALGORITHM_VERSION: u64 = 7;
+pub const MAX_DATA_BYTES: usize = 64 * 1024 * 1024;
+const MODEL_FIELDS: [&str; 7] = [
+    "capacity",
+    "remains",
+    "capacityUnit",
+    "switchUnit",
+    "unit",
+    "measurementMode",
+    "monitoringMode",
+];
 
 fn require(condition: bool, field: &str) -> Result<(), String> {
     if condition {
@@ -76,34 +85,58 @@ fn string_set(values: &[Value], field: &str) -> Result<BTreeSet<String>, String>
 }
 
 pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
+    validate_year(data, allow_legacy, false)?;
+    if data.get("archives").is_some() {
+        require(data["algorithmVersion"] == ALGORITHM_VERSION, "archives")?;
+        let current_year = &data["readingDateRange"]["end"].as_str().unwrap()[..4];
+        let mut years = BTreeSet::new();
+        for archive in array(data, "archives")? {
+            validate_year(archive, false, true)?;
+            let year = &archive["readingDateRange"]["end"].as_str().unwrap()[..4];
+            require(
+                archive["year"] == year && year < current_year && years.insert(year),
+                "archives.year",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_year(data: &Value, allow_legacy: bool, archived: bool) -> Result<(), String> {
     require(data.is_object(), "data")?;
     let version = data["algorithmVersion"].as_u64();
-    if version != Some(ALGORITHM_VERSION) && !(allow_legacy && version == Some(5)) {
+    if version != Some(ALGORITHM_VERSION) && !(allow_legacy && matches!(version, Some(5 | 6))) {
         return Err("数据算法版本不受支持，请刷新页面后重新导入".into());
     }
     require(text(&data["sourceWorkbook"]), "sourceWorkbook")?;
+    if archived {
+        require(
+            ["daily", "dataIssues", "archives"]
+                .iter()
+                .all(|field| data.get(field).is_none()),
+            "archives.inputs",
+        )?;
+        require(
+            data.get("reportDate").is_none_or(date) && data.get("generatedAt").is_none_or(text),
+            "archives.metadata",
+        )?;
+    } else {
+        require(!array(data, "daily")?.is_empty(), "daily")?;
+        array(data, "dataIssues")?;
+    }
     for key in [
         "gases",
-        "daily",
         "inventory",
         "units",
         "months",
         "years",
         "calculationInputs",
         "dataCorrections",
-        "dataIssues",
         "sourceIssues",
     ] {
         array(data, key)?;
     }
-    for key in [
-        "gases",
-        "daily",
-        "units",
-        "months",
-        "years",
-        "calculationInputs",
-    ] {
+    for key in ["gases", "units", "months", "years", "calculationInputs"] {
         require(!array(data, key)?.is_empty(), key)?;
     }
     for key in [
@@ -195,6 +228,48 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
             ),
             "gas.measurementMode",
         )?;
+        if gas.get("configHistory").is_some() {
+            let history = array(gas, "configHistory")?;
+            require(!history.is_empty(), "gas.configHistory")?;
+            let mut previous = "";
+            for model in history {
+                require(
+                    model.is_object() && date(&model["effectiveDate"]),
+                    "gas.configHistory.effectiveDate",
+                )?;
+                let day = model["effectiveDate"].as_str().unwrap();
+                require(
+                    previous < day && day <= end,
+                    "gas.configHistory.effectiveDate",
+                )?;
+                previous = day;
+                for field in ["capacity", "remains"] {
+                    require(
+                        model.get(field).is_some()
+                            && (model[field].is_null()
+                                || model[field].as_f64().is_some_and(|v| v >= 0.)),
+                        "gas.configHistory.values",
+                    )?;
+                }
+                require(
+                    ["unit", "capacityUnit", "switchUnit", "monitoringMode"]
+                        .iter()
+                        .all(|key| text(&model[key])),
+                    "gas.configHistory.units",
+                )?;
+                require(
+                    model["unit"] == gas["unit"]
+                        && model["measurementMode"] == gas["measurementMode"],
+                    "gas.configHistory.model",
+                )?;
+            }
+            require(
+                MODEL_FIELDS
+                    .iter()
+                    .all(|key| history.last().unwrap()[key] == gas[key]),
+                "gas.configHistory.current",
+            )?;
+        }
         let status = &gas["latestStatus"];
         require(
             status.is_object()
@@ -234,17 +309,14 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
         let no = related(&item["gas"])?;
         require(inputs.insert(no), "calculationInputs.duplicate")?;
         require(
-            [
-                "capacity",
-                "remains",
-                "capacityUnit",
-                "switchUnit",
-                "measurementMode",
-                "monitoringMode",
-            ]
-            .iter()
-            .all(|key| item["gas"][key] == gases[&no][key]),
+            MODEL_FIELDS
+                .iter()
+                .all(|key| item["gas"][key] == gases[&no][key]),
             "calculationInputs.model",
+        )?;
+        require(
+            item["gas"].get("configHistory") == gases[&no].get("configHistory"),
+            "calculationInputs.configHistory",
         )?;
         let samples = array(item, "samples")?;
         require(samples.len() >= 2, "calculationInputs.samples")?;
@@ -276,7 +348,9 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
             all_dates.as_ref().is_none_or(|old| *old == dates),
             "sample.date.alignment",
         )?;
-        expected.extend(dates.iter().skip(1).map(|day| (no, day.clone())));
+        if !archived {
+            expected.extend(dates.iter().skip(1).map(|day| (no, day.clone())));
+        }
         all_dates = Some(dates);
         let changes = item["changes"]
             .as_object()
@@ -299,7 +373,7 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
         "calculationInputs.gases",
     )?;
     let mut actual = BTreeSet::new();
-    for row in array(data, "daily")? {
+    for row in data["daily"].as_array().into_iter().flatten() {
         let no = related(row)?;
         require(date(&row["date"]), "daily.date")?;
         let key = (no, row["date"].as_str().unwrap().to_owned());
@@ -318,35 +392,37 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
             ),
             "daily.quality",
         )?;
-        if version == Some(ALGORITHM_VERSION) {
+        if version != Some(5) {
             require(
                 !row["consumption"].is_null() == (row["quality"] == "confirmed"),
                 "daily.confirmed",
             )?;
         }
         require(
-            ["processConsumption", "removedResidual", "change"]
-                .iter()
-                .all(|field| number(&row[field])),
+            [
+                "processConsumption",
+                "removedResidual",
+                "change",
+                "signedBalance",
+            ]
+            .iter()
+            .all(|field| number(&row[field])),
             "daily.values",
         )?;
         require(date(&row["previousDate"]), "daily.previousDate")?;
+        require(
+            row["relatedFillDate"].is_null() || date(&row["relatedFillDate"]),
+            "daily.relatedFillDate",
+        )?;
     }
     require(actual == expected, "daily.complete")?;
+    let dates = all_dates.unwrap();
     require(
-        months
-            == expected
-                .iter()
-                .map(|(_, day)| day[..7].to_owned())
-                .collect(),
+        months == dates[1..].iter().map(|day| day[..7].to_owned()).collect(),
         "months.daily",
     )?;
     require(
-        years
-            == expected
-                .iter()
-                .map(|(_, day)| day[..4].to_owned())
-                .collect(),
+        years == dates[1..].iter().map(|day| day[..4].to_owned()).collect(),
         "years.daily",
     )?;
     for row in array(data, "inventory")? {
@@ -374,7 +450,7 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
         )?;
     }
     for key in ["dataIssues", "sourceIssues"] {
-        for row in array(data, key)? {
+        for row in data[key].as_array().into_iter().flatten() {
             require(
                 row.is_object() && text(&row["type"]) && text(&row["message"]) && text(&row["id"]),
                 "issues.values",
@@ -397,7 +473,7 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
         )?;
         require(
             value.is_object()
-                && matches!(
+                && (matches!(
                     value["action"].as_str(),
                     Some(
                         "accept-reading"
@@ -406,7 +482,8 @@ pub fn validate_data(data: &Value, allow_legacy: bool) -> Result<(), String> {
                             | "confirm-change"
                             | "reject-change"
                     )
-                ),
+                ) || (version == Some(ALGORITHM_VERSION)
+                    && value["action"] == "reject-inference")),
             "calculationOverrides.action",
         )?;
         require(
@@ -466,9 +543,69 @@ mod tests {
     }
     #[test]
     fn legacy_is_load_only() {
+        for version in [5, 6] {
+            let mut data = fixture();
+            data["algorithmVersion"] = version.into();
+            assert!(validate_data(&data, true).is_ok());
+            assert!(validate_data(&data, false).is_err());
+        }
+    }
+
+    fn archived_inputs(year: &str) -> Value {
+        let mut archive: Value =
+            serde_json::from_str(&fixture().to_string().replace("2026", year)).unwrap();
+        let obj = archive.as_object_mut().unwrap();
+        obj.remove("daily");
+        obj.remove("dataIssues");
+        archive["year"] = year.into();
+        archive
+    }
+
+    #[test]
+    fn archives_are_older_unique_inputs_only() {
         let mut data = fixture();
-        data["algorithmVersion"] = 5.into();
-        assert!(validate_data(&data, true).is_ok());
+        let archive = archived_inputs("2025");
+        data["archives"] = serde_json::json!([archive]);
+        data["calculationOverrides"]["TEST-01|2026-01-02"] =
+            serde_json::json!({"action":"reject-inference","rawReading":39});
+        validate_data(&data, false).unwrap();
+        for field in ["archives", "daily", "dataIssues", "calculationInputs"] {
+            let mut invalid = data.clone();
+            invalid["archives"][0][field] = serde_json::json!([]);
+            assert!(validate_data(&invalid, false).is_err(), "{field}");
+        }
+        data["archives"] = serde_json::json!([archive, archive]);
         assert!(validate_data(&data, false).is_err());
+        data["archives"] = serde_json::json!([archived_inputs("2027")]);
+        assert!(validate_data(&data, false).is_err());
+    }
+
+    #[test]
+    fn configuration_dates_and_last_model_match_both_gas_copies() {
+        let mut data = fixture();
+        let mut current = serde_json::json!({"effectiveDate":"2026-01-02"});
+        for field in MODEL_FIELDS {
+            current[field] = data["gases"][0][field].clone();
+        }
+        let mut prior = current.clone();
+        prior["effectiveDate"] = "2026-01-01".into();
+        prior["capacity"] = 45.into();
+        let history = serde_json::json!([prior, current]);
+        data["gases"][0]["configHistory"] = history.clone();
+        assert!(validate_data(&data, false).is_err());
+        data["calculationInputs"][0]["gas"]["configHistory"] = history;
+        validate_data(&data, false).unwrap();
+        for (field, value) in [
+            ("effectiveDate", Value::from("2026-01-01")),
+            ("effectiveDate", Value::from("2026-01-03")),
+            ("unit", "psi".into()),
+            ("capacity", 49.into()),
+            ("capacity", (-1).into()),
+        ] {
+            let mut invalid = data.clone();
+            invalid["gases"][0]["configHistory"][1][field] = value.clone();
+            invalid["calculationInputs"][0]["gas"]["configHistory"][1][field] = value;
+            assert!(validate_data(&invalid, false).is_err(), "{field}");
+        }
     }
 }

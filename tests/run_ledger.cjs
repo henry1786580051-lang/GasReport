@@ -11,7 +11,7 @@ const document = {getElementById(id) { if (!elements.has(id)) elements.set(id, e
 const errors = [];
 const context = vm.createContext({window: {setTimeout, clearTimeout}, document, console: {...console, error: (...args) => errors.push(args)}, structuredClone,
   AbortController, TextEncoder, setTimeout, clearTimeout});
-for (const name of ['src/vendor/xlsx.full.min.js', 'src/data-contract.js', 'src/data-store.js', 'src/consumption-engine.js']) {
+for (const name of ['src/vendor/xlsx.full.min.js', 'src/data-contract.js', 'src/data-store.js', 'src/consumption-engine.js', 'src/workbook-import.js', 'src/year-ledger.js', 'src/dashboard.js']) {
   vm.runInContext(fs.readFileSync(path.join(root, name), 'utf8'), context);
 }
 context.window.XLSX = context.XLSX;
@@ -21,8 +21,10 @@ if (!source.includes('  init();\n})();')) throw new Error('Application entry poi
 vm.runInContext(source.replace('  init();\n})();', `
   window.testHelpers = [inferredCylinderChange, recordedCylinderChange, adaptiveReadingTolerance];
   window.recalculateLedger = recalculateLedger;
-  window.testUI = {confirmedTotal, trendPoint, formatNumber, formatValue, renderUnitCards, renderDailyTable,
-    renderAggregateTable, renderYearSummaryTable, readingStatus, statusBadge, activateData, loadSavedData, handleExcelFile, updateFromDownloadDirectory,
+  window.testUI = {newestWorkbook, settlement, averageAvailable, expiryBadge, reviewGroups, confirmedTotal, trendPoint, formatNumber, formatValue, renderUnitCards, renderDailyTable,
+    renderAggregateTable, renderYearSummaryTable, readingStatus, statusBadge, gasStatusForDate, gasReadingBadge, renderCylinderStatusTable,
+    baselineEpisodesThrough, dataHealthAlerts, crossesConsumptionMonth, crossMonthSummary, openLedgerReview, saveLedgerReview,
+    activateData, loadSavedData, handleExcelFile, updateFromDownloadDirectory,
     getState() { return {data: DATA, revision: dataRevision, generation: dataGeneration, busy: dataBusy}; },
     setStore(methods) { Object.assign(dataStore, methods); },
     setInitialization(promise) { initialization = promise; },

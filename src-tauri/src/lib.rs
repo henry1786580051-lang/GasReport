@@ -8,7 +8,7 @@ mod data_contract;
 mod local_store;
 use local_store::{atomic_write, lock_file, LocalStore, SaveResult, Snapshot};
 
-const TARGET_PREFIX: &str = "特气每日用量记录表2026年最新版";
+const TARGET_PREFIX: &str = "特气每日用量记录表";
 const MAX_WORKBOOK_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -75,29 +75,26 @@ fn write_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
     atomic_write(&path, text.as_bytes()).map_err(|error| format!("无法写入配置：{error}"))
 }
 
-fn is_target_workbook(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    if name.starts_with("~$") {
-        return false;
+fn workbook_year(path: &Path) -> Option<u16> {
+    let name = path.file_name()?.to_str()?;
+    let (stem, extension) = name.rsplit_once('.')?;
+    if !matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "xlsx" | "xlsm" | "xls"
+    ) {
+        return None;
     }
-    let lower = name.to_ascii_lowercase();
-    let valid_ext = lower.ends_with(".xlsx") || lower.ends_with(".xlsm") || lower.ends_with(".xls");
-    if !valid_ext {
-        return false;
+    let (year, suffix) = stem.strip_prefix(TARGET_PREFIX)?.split_once("年最新版")?;
+    if year.len() != 4 || !year.starts_with("20") || !year.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
     }
-    let stem = name.rsplit_once('.').map(|pair| pair.0).unwrap_or(name);
-    stem == TARGET_PREFIX
-        || stem.strip_prefix(TARGET_PREFIX).is_some_and(|suffix| {
-            suffix
-                .trim_start()
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
-                })
-        })
+    if !suffix.is_empty() {
+        let digits = suffix.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
+    year.parse().ok()
 }
 
 fn workbook_info(path: &Path) -> Result<WorkbookInfo, String> {
@@ -126,18 +123,16 @@ fn matching_workbooks(directory: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory).map_err(|error| format!("无法读取目录：{error}"))? {
         let path = entry.map_err(|error| error.to_string())?.path();
-        if is_target_workbook(&path) && path.is_file() {
-            files.push(path);
+        if let Some(year) = workbook_year(&path) {
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    files.push((year, meta.modified().ok(), path));
+                }
+            }
         }
     }
-    files.sort_by(|a, b| {
-        let a_modified = fs::metadata(a).and_then(|meta| meta.modified()).ok();
-        let b_modified = fs::metadata(b).and_then(|meta| meta.modified()).ok();
-        b_modified
-            .cmp(&a_modified)
-            .then_with(|| b.file_name().cmp(&a.file_name()))
-    });
-    Ok(files)
+    files.sort_by(|a, b| b.cmp(a));
+    Ok(files.into_iter().map(|(_, _, path)| path).collect())
 }
 
 fn latest_workbook(directory: &Path) -> Result<Option<PathBuf>, String> {
@@ -200,7 +195,7 @@ async fn read_latest_workbook(app: AppHandle) -> Result<Response, String> {
             .source_directory
             .ok_or_else(|| "尚未选择下载目录".to_string())?;
         let latest = latest_workbook(&PathBuf::from(source))?
-            .ok_or_else(|| "未找到特气每日用量记录表2026年最新版".to_string())?;
+            .ok_or_else(|| "未找到特气每日用量记录表（20xx年最新版）".to_string())?;
         let size = fs::metadata(&latest)
             .map_err(|error| format!("无法读取 Excel 信息：{error}"))?
             .len();
@@ -270,20 +265,56 @@ pub fn run() {
 mod tests {
     use super::*;
     #[test]
+    fn directory_prefers_year_then_modification_time() {
+        let root = std::env::temp_dir().join(format!(
+            "gasreport-year-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let expected = "特气每日用量记录表2027年最新版 (2).xlsx";
+        for (index, name) in [
+            "特气每日用量记录表2027年最新版.xlsx",
+            expected,
+            "特气每日用量记录表2026年最新版.xlsx",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = fs::File::create(root.join(name)).unwrap();
+            file.set_modified(
+                UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + index as u64 * 10),
+            )
+            .unwrap();
+        }
+        let found = latest_workbook(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(root.join(expected)));
+    }
+
+    #[test]
     fn workbook_names_match_browser_rules() {
-        for name in [
-            format!("{TARGET_PREFIX}.xlsx"),
-            format!("{TARGET_PREFIX} (2).XLSX"),
+        for (name, year) in [
+            ("特气每日用量记录表2026年最新版.xlsx", 2026),
+            ("特气每日用量记录表2027年最新版 (2).XLSX", 2027),
+            ("特气每日用量记录表2030年最新版(10).xlsm", 2030),
+            ("特气每日用量记录表2099年最新版.xls", 2099),
         ] {
-            assert!(is_target_workbook(Path::new(&name)));
+            assert_eq!(workbook_year(Path::new(name)), Some(year));
         }
         for name in [
-            format!("{TARGET_PREFIX}(backup).xlsx"),
-            format!("~${TARGET_PREFIX}.xlsx"),
-            format!("{TARGET_PREFIX}() .xlsx"),
-            format!("{TARGET_PREFIX}(2)extra.xlsx"),
+            "特气每日用量记录表2027年最新版(backup).xlsx",
+            "~$特气每日用量记录表2026年最新版.xlsx",
+            "特气每日用量记录表2026年最新版() .xlsx",
+            "特气每日用量记录表2026年最新版(2)extra.xlsx",
+            "特气每日用量记录表26年最新版.xlsx",
+            "特气每日用量记录表2100年最新版.xlsx",
+            "特气每日用量记录表20甲年最新版.xlsx",
         ] {
-            assert!(!is_target_workbook(Path::new(&name)));
+            assert_eq!(workbook_year(Path::new(name)), None);
         }
     }
 }

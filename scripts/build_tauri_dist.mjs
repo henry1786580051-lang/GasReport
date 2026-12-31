@@ -7,7 +7,10 @@ const dist = join(root, "dist");
 
 export const entries = [
   ["index.html", "index.html"],
+  ["src/dashboard.js", "src/dashboard.js"],
   ["src/app.js", "src/app.js"],
+  ["src/workbook-import.js", "src/workbook-import.js"],
+  ["src/year-ledger.js", "src/year-ledger.js"],
   ["src/data-contract.js", "src/data-contract.js"],
   ["src/data-store.js", "src/data-store.js"],
   ["src/consumption-engine.js", "src/consumption-engine.js"],

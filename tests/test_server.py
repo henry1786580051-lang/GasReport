@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -50,6 +51,9 @@ class ServerSecurityTests(unittest.TestCase):
 
     def test_public_assets_but_not_workspace_files(self):
         self.assertEqual(self.request('/')[0], 200)
+        for name in ['dashboard.js', 'workbook-import.js', 'year-ledger.js']:
+            (self.root / 'src' / name).write_text('/* synthetic module */')
+            self.assertEqual(self.request('/src/' + name)[0], 200)
         for path in ['/src/data.js', '/.git/config', '/secret.xlsx', '/private/state.json', '/%2e%2e/secret.xlsx', '/src/']:
             with self.subTest(path=path):
                 self.assertEqual(self.request(path)[0], 404)
@@ -86,6 +90,19 @@ class ServerSecurityTests(unittest.TestCase):
         status, headers, body = self.request('/api/latest-workbook')
         self.assertEqual(status, 200)
         self.assertEqual(body, b'synthetic workbook bytes')
+
+    def test_directory_prefers_business_year_before_modification_time(self):
+        directory = self.root / 'downloads'
+        for timestamp, name in enumerate([
+            '特气每日用量记录表2027年最新版.xlsx', '特气每日用量记录表2027年最新版 (2).XLSM',
+            '特气每日用量记录表2026年最新版.xlsx', '特气每日用量记录表2100年最新版.xls',
+            '~$特气每日用量记录表2028年最新版.xlsx', '特气每日用量记录表2028年最新版 (draft).xlsx',
+        ]):
+            path = directory / name
+            path.write_bytes(str(timestamp).encode())
+            os.utime(path, (1700000000 + timestamp, 1700000000 + timestamp))
+        self.assertEqual(self.request('/api/source-directory', {'path': str(directory)})[0], 200)
+        self.assertEqual(self.request('/api/latest-workbook')[2], b'1')
 
     def test_save_requires_revision_and_complete_schema(self):
         data = json.loads(FIXTURE.read_text())

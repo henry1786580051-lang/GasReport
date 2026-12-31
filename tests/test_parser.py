@@ -41,9 +41,16 @@ class ParserTests(unittest.TestCase):
         python, javascript = parse(sheets, corrections)
         self.assertNotIn('error', python)
         self.assertNotIn('error', javascript)
-        for key in ['gases', 'daily', 'inventory', 'dataIssues', 'dataCorrections', 'calculationInputs', 'readingDateRange']:
+        for key in ['algorithmVersion', 'gases', 'daily', 'inventory', 'dataIssues', 'sourceIssues', 'dataCorrections', 'calculationInputs', 'readingDateRange']:
             self.assertEqual(python[key], javascript[key], key)
         return python
+
+    def test_negative_balance_alert_is_derived_not_archived_as_source_data(self):
+        data = self.consistent(tables(values=[2, 55]))
+        self.assertIsNone(data['daily'][0]['consumption'])
+        self.assertEqual(data['daily'][0]['signedBalance'], -3)
+        self.assertIn('negative-balance', [item['type'] for item in data['dataIssues']])
+        self.assertNotIn('negative-balance', [item['type'] for item in data['sourceIssues']])
 
     def test_operation_identity_not_number_controls_quantity(self):
         sheets = tables()
@@ -120,6 +127,31 @@ class ParserTests(unittest.TestCase):
             for result in parse(sheets):
                 self.assertIn('error', result)
                 self.assertIn('数量', result['error'])
+
+    def test_operation_identity_without_number_and_single_space_tab(self):
+        sheets = tables()
+        sheets['Gas Change'] = sheets.pop('Gas  Change')
+        sheets['Gas Change'][2] = [None, 'TEST-01', None, 2]
+        result = self.consistent(sheets)
+        self.assertEqual(result['daily'][0]['consumption'], 62)
+        self.assertEqual(result['daily'][0]['change'], 2)
+
+    def test_text_operation_quantity_cannot_silently_become_zero(self):
+        sheets = tables()
+        sheets['Gas  Change'][2][3] = '???'
+        for result in parse(sheets):
+            self.assertIn('数量', result['error'])
+
+    def test_partial_trailing_column_is_flagged_with_last_complete_day(self):
+        sheets = tables()
+        rows = sheets['Reading Taken']
+        rows[1].append('2026-01-03')
+        rows[2].append(47)
+        rows.extend([[2, 'kg', 'TEST-B', 35, 32], [3, 'kg', 'TEST-C', 40, 39]])
+        result = self.consistent(sheets)
+        self.assertEqual(result['readingDateRange']['end'], '2026-01-02')
+        self.assertTrue(any(x['type']=='partial-dates' and '2026-01-03' in x['message']
+                            for x in result['sourceIssues']))
 
     def test_private_correction_is_applied_without_changing_raw_reading(self):
         sheets = tables(values=[40, 49])

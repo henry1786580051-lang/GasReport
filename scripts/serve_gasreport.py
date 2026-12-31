@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import secrets
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -12,20 +11,20 @@ from urllib.parse import quote, unquote, urlparse
 
 try:
     from .data_contract import ALGORITHM_VERSION, validate_data
-    from .local_store import LocalStore, RevisionConflict, atomic_write, file_lock, read_json
+    from .local_store import LocalStore, RevisionConflict, atomic_write, file_lock, read_json, matching_workbooks, TARGET_WORKBOOK_PATTERN
 except ImportError:
     from data_contract import ALGORITHM_VERSION, validate_data
-    from local_store import LocalStore, RevisionConflict, atomic_write, file_lock, read_json
+    from local_store import LocalStore, RevisionConflict, atomic_write, file_lock, read_json, matching_workbooks, TARGET_WORKBOOK_PATTERN
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = ROOT / ".gasreport" / "state.json"
-TARGET_WORKBOOK_PATTERN = re.compile(r"^特气每日用量记录表2026年最新版(?:\s*\(\d+\))?\.(xlsx|xlsm|xls)$", re.I)
 MAX_WORKBOOK_BYTES = 50 * 1024 * 1024
-MAX_JSON_BODY_BYTES = 40 * 1024 * 1024
+MAX_JSON_BODY_BYTES = 80 * 1024 * 1024
 DATA_ALGORITHM_VERSION = ALGORITHM_VERSION
 STATIC_FILES = {
     "/index.html", "/src/app.js", "/src/styles.css", "/src/data-contract.js",
     "/src/data-store.js", "/src/consumption-engine.js", "/src/encyclopedia-data.js",
+    "/src/dashboard.js", "/src/workbook-import.js", "/src/year-ledger.js",
     "/src/vendor/xlsx.full.min.js", "/src/vendor/echarts.min.js",
 }
 
@@ -194,10 +193,7 @@ class GasReportHandler(SimpleHTTPRequestHandler):
             raise ValueError("请求必须为 JSON 对象")
         return payload
 
-    @staticmethod
-    def matching_workbooks(directory):
-        files = [path for path in directory.iterdir() if TARGET_WORKBOOK_PATTERN.fullmatch(path.name) and not path.name.startswith("~$") and path.is_file()]
-        return sorted(files, key=lambda path: (path.stat().st_mtime, path.name), reverse=True)
+    matching_workbooks = staticmethod(matching_workbooks)
 
     @classmethod
     def latest_workbook(cls, directory):

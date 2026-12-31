@@ -12,7 +12,7 @@ def inspect_formula_quality(workbook, dates, gases):
     iso = lambda value: as_date(value).isoformat() if as_date(value) else None
     columns = {iso(sheet.cell(2, c).value): c for c in range(1, sheet.max_column + 1)} if sheet else {}
     rows = {as_number(sheet.cell(r, 1).value): r for r in range(3, sheet.max_row + 1)} if sheet else {}
-    refs = re.compile(r"'(Reading Taken|Gas  Change|S.G-FAB)'!\$?([A-Z]+)\$?(\d+)")
+    refs = re.compile(r"'(Reading Taken|Gas {1,2}Change|S\.G-FAB)'!\$?([A-Z]+)\$?(\d+)")
     issues = []
     for index in range(1, len(dates)):
         day, previous = dates[index], dates[index - 1]
@@ -27,11 +27,14 @@ def inspect_formula_quality(workbook, dates, gases):
             matches = refs.findall(formula)
             bad = not matches
             for name, letters, number in matches:
+                if name not in workbook.sheetnames:
+                    bad = True
+                    continue
                 target = workbook[name]
                 r, c = int(number), column_index_from_string(letters)
                 if name == 'Reading Taken':
                     bad |= as_number(target.cell(r, 1).value) != gas['no'] or normalized_id(target.cell(r, 3).value) != normalized_id(gas['id']) or iso(target.cell(2, c).value) not in [previous, day]
-                elif name == 'Gas  Change':
+                elif name in ('Gas  Change', 'Gas Change'):
                     bad |= as_number(target.cell(r, 1).value) != gas['no'] or normalized_change_id(target.cell(r, 2).value) != normalized_id(gas['id']) or iso(target.cell(2, c).value) != day
                 else:
                     bad |= c not in [4, 9] or normalized_id(target.cell(r, 3).value) != normalized_id(gas['id'])

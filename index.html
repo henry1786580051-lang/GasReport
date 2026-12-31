@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>GasReport</title>
-    <link rel="stylesheet" href="./src/styles.css" />
+    <link rel="stylesheet" href="./src/styles.css?v=7" />
   </head>
   <body>
     <div class="app-frame">
@@ -41,7 +41,8 @@
         </nav>
 
         <div class="sidebar-section">
-          <div class="sidebar-label">当前读数</div>
+          <div class="sidebar-label" id="bookLabel">最新读数</div>
+          <select id="bookYear" class="book-year" aria-label="切换账本年份" hidden></select>
           <div class="sidebar-card">
             <div class="sidebar-date" id="latestReadingDate">--</div>
             <div class="sidebar-small">23:00</div>
@@ -98,12 +99,27 @@
       </section>
     </div>
 
+    <dialog class="ledger-dialog import-review" id="importReview" aria-labelledby="importTitle">
+      <form id="reviewImportForm">
+        <h2 id="importTitle">导入核对</h2>
+        <div id="importDiff"></div>
+        <div class="source-dialog-actions">
+          <button type="button" class="dialog-button secondary" id="dismissImport">取消</button>
+          <button type="submit" class="dialog-button primary" id="acceptImport">确认导入</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog class="ledger-dialog" id="ledgerDialog" aria-labelledby="ledgerTitle">
       <form id="ledgerForm">
         <h2 id="ledgerTitle">数据核对</h2>
         <p id="ledgerSubject" class="ledger-subject"></p>
         <p id="ledgerFacts" class="ledger-facts"></p>
         <label class="ledger-field" for="ledgerAction"><span>核对结果</span><select id="ledgerAction"></select></label>
+        <div id="ledgerCalibrationField" hidden>
+          <label class="ledger-field" for="ledgerCalibrationDate"><span>校准日期</span><select id="ledgerCalibrationDate"></select></label>
+          <p id="ledgerCalibrationPreview" class="ledger-facts"></p>
+        </div>
         <div id="ledgerChangeFields" hidden>
           <p id="ledgerChangeRecord" class="ledger-facts"></p>
           <label class="ledger-field" for="ledgerChangeQuantity"><span>换瓶数量（瓶）</span><input id="ledgerChangeQuantity" type="number" min="1" step="1" /></label>
@@ -121,10 +137,13 @@
 
     <script src="./src/vendor/xlsx.full.min.js"></script>
     <script src="./src/vendor/echarts.min.js"></script>
-    <script src="./src/data-contract.js?v=6"></script>
-    <script src="./src/data-store.js?v=6"></script>
+    <script src="./src/data-contract.js?v=7"></script>
+    <script src="./src/data-store.js?v=7"></script>
     <script src="./src/encyclopedia-data.js?v=20260621-knowledge-base"></script>
-    <script src="./src/consumption-engine.js?v=6"></script>
-    <script src="./src/app.js?v=20260831-reviewed"></script>
+    <script src="./src/consumption-engine.js?v=7"></script>
+    <script src="./src/workbook-import.js?v=7"></script>
+    <script src="./src/year-ledger.js?v=7"></script>
+    <script src="./src/dashboard.js?v=7"></script>
+    <script src="./src/app.js?v=7"></script>
   </body>
 </html>

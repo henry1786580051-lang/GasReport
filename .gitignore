@@ -1,5 +1,9 @@
 node_modules/
 src-tauri/target/
+/artifacts/*.dmg
+# Old local branding and screenshots
+/*-*-*-*-*.PNG
+/assets/gasreport-encyclopedia.png
 dist/
 .DS_Store
 *.log

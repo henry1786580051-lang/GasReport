@@ -66,7 +66,7 @@
               if (data) {
                 if (snapshot.data) store.put(snapshot, "backup");
                 const next = {storageVersion: 1, revision: snapshot.revision + 1, data};
-                if (new TextEncoder().encode(JSON.stringify(next)).length > 32 * 1024 * 1024) throw new Error("解析数据超过 32 MB，未保存");
+                if (new TextEncoder().encode(JSON.stringify(next)).length > 64 * 1024 * 1024) throw new Error("解析数据超过 64 MB，未保存");
                 store.put(next, "current");
                 result = {ok: true, revision: next.revision};
               } else result = snapshot;

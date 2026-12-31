@@ -72,7 +72,7 @@ fn read_value(path: &Path) -> Result<Value, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > MAX_DATA_BYTES {
-        return Err("本地数据超过 32 MB，已停止加载".into());
+        return Err("本地数据超过 64 MiB，已停止加载".into());
     }
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
@@ -201,7 +201,7 @@ impl LocalStore {
         };
         let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_DATA_BYTES {
-            return Err("解析数据超过 32 MB，拒绝写入本地缓存".into());
+            return Err("解析数据超过 64 MiB，拒绝写入本地缓存".into());
         }
         if current.data.is_some() {
             atomic_write(

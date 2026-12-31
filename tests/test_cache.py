@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.serve_gasreport import GasReportHandler
-from scripts.generate_data import load_saved_overrides
-from scripts.data_contract import validate_data
+from scripts.generate_data import check_offline_update, load_saved_overrides
+from scripts.data_contract import MODEL_FIELDS, validate_data
 from scripts.local_store import LocalStore, RevisionConflict
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -16,6 +16,22 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 def snapshot():
     return json.loads((FIXTURES / 'snapshot.json').read_text())
+
+
+def archived_inputs(year='2025'):
+    archive = json.loads(json.dumps(snapshot()).replace('2026', year))
+    archive['year'] = year
+    del archive['daily'], archive['dataIssues']
+    return archive
+
+
+def with_config_history():
+    data = snapshot()
+    current = {key: data["gases"][0][key] for key in MODEL_FIELDS}
+    versions = [dict(current, effectiveDate='2026-01-01', capacity=45), dict(current, effectiveDate='2026-01-02')]
+    data['gases'][0]['configHistory'] = versions
+    data['calculationInputs'][0]['gas']['configHistory'] = deepcopy(versions)
+    return data
 
 
 def concurrent_save(path, ready, queue):
@@ -28,6 +44,66 @@ def concurrent_save(path, ready, queue):
 
 
 class CacheValidationTests(unittest.TestCase):
+    def test_v5_and_v6_load_but_cannot_overwrite_v7(self):
+        for version in [5, 6]:
+            data = dict(snapshot(), algorithmVersion=version)
+            validate_data(data, allow_legacy=True)
+            with self.assertRaisesRegex(ValueError, '算法版本'):
+                validate_data(data)
+
+    def test_rollover_keeps_replay_inputs_and_confirmation(self):
+        data = with_config_history()
+        data['archives'] = [archived_inputs()]
+        data['calculationOverrides']['TEST-01|2026-01-02'] = dict(action='reject-inference', rawReading=39)
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalStore(Path(directory) / 'state.json')
+            store.save(data, 0)
+            self.assertEqual(store.load()['data'], data)
+            store.save(data, 1)
+            store.path.write_text('{broken')
+            self.assertEqual(store.load()['data'], data)
+
+    def test_archive_must_be_replayable_unique_and_earlier(self):
+        archive = archived_inputs()
+        invalid = deepcopy(archive)
+        invalid['calculationInputs'][0]['samples'] = []
+        for bad in [None, [{}], [invalid], [archive, archive], [archived_inputs('2027')],
+                    [dict(archive, year='2024')], [dict(archive, algorithmVersion=6)],
+                    [dict(archive, daily=[])], [dict(archive, dataIssues=[])], [dict(archive, archives=[])]]:
+            with self.subTest(archives=bad):
+                with self.assertRaises(ValueError):
+                    validate_data(dict(snapshot(), archives=bad))
+
+    def test_configuration_history_is_consistent_and_ordered(self):
+        for change in [dict(unit='psi'), dict(capacity=-1), dict(capacity=45), dict(effectiveDate='2026-01-01'),
+                       dict(effectiveDate='2026-01-03'), dict(effectiveDate='invalid')]:
+            data = with_config_history()
+            for gas in [data['gases'][0], data['calculationInputs'][0]['gas']]:
+                gas['configHistory'][1].update(change)
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    validate_data(data)
+        data = with_config_history()
+        data['calculationInputs'][0]['gas']['configHistory'][0]['capacity'] = 31
+        with self.assertRaises(ValueError):
+            validate_data(data)
+
+    def test_offline_update_never_discards_archive_or_rewrites_configuration(self):
+        check_offline_update({}, snapshot())
+        check_offline_update(snapshot(), snapshot())
+        for saved in [with_config_history(), dict(snapshot(), archives=[archived_inputs()])]:
+            with self.assertRaisesRegex(ValueError, '应用中导入'):
+                check_offline_update(saved, snapshot())
+        for change in [{'end': '2026-01-01'}, {'start': '2026-01-02'}, {'end': '2027-01-02'}]:
+            incoming = snapshot()
+            incoming['readingDateRange'].update(change)
+            with self.assertRaisesRegex(ValueError, '应用中导入'):
+                check_offline_update(snapshot(), incoming)
+        incoming = snapshot()
+        incoming['gases'][0]['capacity'] = 60
+        with self.assertRaisesRegex(ValueError, '应用中导入'):
+            check_offline_update(snapshot(), incoming)
+
     def test_old_tab_cannot_overwrite_new_algorithm_cache(self):
         with self.assertRaisesRegex(ValueError, '算法版本'):
             GasReportHandler.validate_data({'algorithmVersion': 4})

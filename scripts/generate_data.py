@@ -12,18 +12,18 @@ try:
     from .consumption_engine import reconcile_series, bind_legacy_overrides
     from .formula_quality import inspect_formula_quality
     from .data_contract import ALGORITHM_VERSION, validate_data
-    from .local_store import LocalStore
+    from .local_store import LocalStore, matching_workbooks
     from .workbook_model import as_date, as_number, clean_text, normalized_id, normalize_unit, normalized_change_id
 except ImportError:
     from consumption_engine import reconcile_series, bind_legacy_overrides
     from formula_quality import inspect_formula_quality
     from data_contract import ALGORITHM_VERSION, validate_data
-    from local_store import LocalStore
+    from local_store import LocalStore, matching_workbooks
     from workbook_model import as_date, as_number, clean_text, normalized_id, normalize_unit, normalized_change_id
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKBOOK_PATH = Path(sys.argv[1]).expanduser() if len(sys.argv) > 1 else ROOT / "特气每日用量记录表2026年最新版.xlsx"
+WORKBOOK_PATH = Path(sys.argv[1]).expanduser() if __name__ == "__main__" and len(sys.argv) > 1 else None
 OUTPUT_PATH = ROOT / "src" / "data.js"
 DATA_ALGORITHM_VERSION = ALGORITHM_VERSION
 GAS_MONITORING_RULES = {
@@ -317,9 +317,12 @@ def sum_consumption(records: list[dict[str, Any]]) -> float:
 
 
 def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str, Any]:
-    wb = openpyxl.load_workbook(WORKBOOK_PATH, data_only=True)
+    workbook_path = WORKBOOK_PATH or next(iter(matching_workbooks(ROOT)), None)
+    if not workbook_path:
+        raise FileNotFoundError("未找到特气每日用量记录表，请指定 Excel 文件路径")
+    wb = openpyxl.load_workbook(workbook_path, data_only=True)
     reading = wb["Reading Taken"]
-    gas_change = wb["Gas  Change"]
+    gas_change = wb["Gas  Change" if "Gas  Change" in wb.sheetnames else "Gas Change"]
     fab = wb["S.G-FAB"]
     inventory = wb["Cylinder Inventory"]
     data_issues: list[dict[str, Any]] = []
@@ -358,6 +361,12 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
     latest_population = reading_date_candidates[latest_candidate_index][2]
     trailing_blank_date_columns = len(reading_date_candidates) - latest_candidate_index - 1
 
+    incomplete = [day for day, _, count in reading_date_candidates[latest_candidate_index + 1:] if count]
+    if incomplete:
+        data_issues.append(dict(type="partial-dates", severity="warning", no=0, id="Reading Taken",
+                                date=reading_dates[-1][0], unit="", count=len(incomplete),
+                                message="未纳入读数不足半数的末尾日期：" + "、".join(incomplete)))
+
     change_date_cols: dict[str, int] = {}
     for col in range(3, gas_change.max_column + 1):
         current_date = as_date(gas_change.cell(2, col).value)
@@ -388,13 +397,16 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
     change_by_no, change_by_id = {}, {}
     for row in range(3, gas_change.max_row + 1):
         no = as_number(gas_change.cell(row, 1).value)
-        if no is None:
-            continue
-        no_int = int(no)
         gas_id = clean_text(gas_change.cell(row, 2).value)
+        if no is None and not gas_id:
+            continue
+        no_int = int(no) if no is not None else None
         changes = {}
         for day, col in change_date_cols.items():
-            value = as_number(gas_change.cell(row, col).value)
+            raw_quantity = gas_change.cell(row, col).value
+            value = as_number(raw_quantity)
+            if value is None and clean_text(raw_quantity):
+                raise ValueError(f'Gas Change {gas_id or no_int} {day} 数量无效')
             if value:
                 changes[day] = value
         if not gas_id:
@@ -504,7 +516,7 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
         ):
             high_values = [value for value in valid_positive if value > capacity * 1.05]
             observed_p95 = percentile(valid_positive, 0.95)
-            if len(high_values) >= 10 and observed_p95 is not None and observed_p95 <= capacity * 1.25:
+            if len(high_values) >= 10 and observed_p95 is not None and capacity < observed_p95 <= capacity * 1.25:
                 observed_full = observed_p95
                 data_issues.append(
                     {
@@ -579,7 +591,7 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
         if item['changes'] and normalized_change_id(item['id']) not in seen_ids:
             data_issues.append(dict(type='schema-mismatch', severity='warning', no=0, id=item['id'], date=None, unit='',
                                     message='Gas Change 中的操作未找到对应气柜，未套用到同编号的其他气体。'))
-    formula_wb = openpyxl.load_workbook(WORKBOOK_PATH, data_only=False)
+    formula_wb = openpyxl.load_workbook(workbook_path, data_only=False)
     data_issues.extend(inspect_formula_quality(formula_wb, [day for day, _ in reading_dates], gases))
     formula_wb.close()
     report_date = date.today()
@@ -666,7 +678,7 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
 
     result = {
         "algorithmVersion": DATA_ALGORITHM_VERSION,
-        "sourceWorkbook": WORKBOOK_PATH.name,
+        "sourceWorkbook": workbook_path.name,
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "reportDate": report_date.isoformat(),
         "readingDateRange": {
@@ -687,7 +699,7 @@ def build_data(calculation_overrides=None, reading_corrections=None) -> dict[str
         "calculationOverrides": calculation_overrides,
         "sourceIssues": [item for item in data_issues if item['type'] not in {
             'zero-review', 'reading-spike', 'baseline-review', 'fill-review', 'meter-reset',
-            'stale-confirmation', 'unmatched-change-record'}],
+            'stale-confirmation', 'unmatched-change-record', 'negative-balance'}],
         "overview": {
             "latestReadingDate": latest_reading_date,
             "latestDailyDate": latest_reading_date,
@@ -718,11 +730,29 @@ def load_saved_overrides(path: Path) -> dict[str, Any]:
     return overrides
 
 
+def check_offline_update(saved: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Only the interactive importer can replay archives and date configuration changes."""
+    if not saved:
+        return
+    if saved.get("archives") or any(gas.get("configHistory") for gas in saved["gases"]):
+        raise ValueError("已有年度归档或历史配置，请在应用中导入 Excel，原数据未覆盖")
+    old, new = saved["readingDateRange"], incoming["readingDateRange"]
+    if old["end"][:4] != new["end"][:4] or new["start"] > old["start"] or new["end"] < old["end"]:
+        raise ValueError("工作簿跨年或日期范围缩短，请在应用中导入 Excel，原数据未覆盖")
+    by_id = {normalized_id(gas["id"]): gas for gas in incoming["gases"]}
+    fields = ("unit", "capacity", "remains", "capacityUnit", "switchUnit", "measurementMode", "monitoringMode")
+    for gas in saved["gases"]:
+        current = by_id.get(normalized_id(gas["id"]))
+        if not current or any(current.get(key) != gas.get(key) for key in fields):
+            raise ValueError("气柜缺失或配置发生变化，请在应用中导入 Excel，原数据未覆盖")
+
+
 def main() -> None:
     store = LocalStore(ROOT / '.gasreport' / 'state.json', OUTPUT_PATH)
     snapshot = store.load()
     saved = snapshot['data'] or {}
     data = build_data(bind_legacy_overrides(saved), saved.get('dataCorrections', []))
+    check_offline_update(saved, data)
     result = store.save(data, snapshot['revision'])
     print(f"Saved private data revision {result['revision']}")
     print(json.dumps(data["dataQuality"], ensure_ascii=False))
